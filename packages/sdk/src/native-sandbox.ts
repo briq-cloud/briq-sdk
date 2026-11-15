@@ -174,14 +174,6 @@ export function nativeSandbox(options: NativeOptions) {
   const client = new Briq(options.apiKey, { baseUrl: origin, fetch: http });
   // Classify the caller's transport, not the wrapper we supply to the control client.
   const execution = new ExecutionRouter(options.execution, options.fetch !== undefined);
-  const strictRegional = options.execution?.mode === 'regional';
-  const requireCentral = () => {
-    if (strictRegional)
-      throw fail(
-        'unsupported',
-        'Regional execution supports only finite non-streaming HTTP commands',
-      );
-  };
   const managedIds = new Set<string>();
   async function destroyKnown(id: string) {
     let current: BriqRecord;
@@ -249,7 +241,6 @@ export function nativeSandbox(options: NativeOptions) {
   const run = async (id: string, input: Parameters<typeof runArgv>[3]) => {
     validate(input);
     if (!viaHttp(input)) {
-      requireCentral();
       return centralRun(id, input);
     }
     await managed(id);
@@ -294,8 +285,6 @@ export function nativeSandbox(options: NativeOptions) {
     keyMode: 'best-effort',
     capabilities: new Set<never>(),
     async create(input: CreateInput) {
-      // Eager readiness requires a cancellable stream, which regional HTTP cannot acknowledge.
-      if (eager) requireCentral();
       for (const field of ['idleTimeoutMs', 'timeoutMs', 'from'] as const)
         if (input[field] !== undefined)
           throw fail('unsupported', `Briq cannot enforce requested ${field}`);
@@ -505,7 +494,6 @@ export function nativeSandbox(options: NativeOptions) {
     files: files(
       client,
       async (id) => {
-        requireCentral();
         await managed(id);
       },
       centralRun,

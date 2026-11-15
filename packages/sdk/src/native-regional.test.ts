@@ -29,7 +29,7 @@ const command = (extra: Partial<Command> = {}): Command => ({
   onChunk: () => {},
   ...extra,
 });
-function fixture(mode: 'central' | 'auto' | 'regional' = 'regional', custom = true) {
+function fixture(custom = true) {
   let revision = 0;
   const control = vi.fn<typeof fetch>(async (url) => {
     const path = new URL(String(url)).pathname;
@@ -62,7 +62,7 @@ function fixture(mode: 'central' | 'auto' | 'regional' = 'regional', custom = tr
     apiKey: 'control-only',
     baseUrl: 'https://control.test',
     ...(custom ? { fetch: control } : {}),
-    execution: { mode, ...(custom ? { fetch: regional, maxCommands: 2 } : {}) },
+    execution: { ...(custom ? { fetch: regional, maxCommands: 2 } : {}) },
   });
   return { client, control, regional };
 }
@@ -105,7 +105,7 @@ it('does not classify its default fetch wrapper as a custom control transport', 
     String(url).startsWith('https://execution.test') ? f.regional(url, init) : f.control(url, init),
   );
   vi.stubGlobal('fetch', transport);
-  const client = fixture('auto', false).client;
+  const client = fixture(false).client;
   await client.run('bq_owned', command());
   expect(f.regional).toHaveBeenCalledOnce();
   expect(JSON.parse(f.control.mock.calls[1]![1]!.body as string).maxCommands).toBe(4);
@@ -113,7 +113,7 @@ it('does not classify its default fetch wrapper as a custom control transport', 
 it.each(['lost', 'malformed', 'refused', 'bad-exit', 'bad-timeout'])(
   'never falls back or repeats an uncertain regional command: %s',
   async (failure) => {
-    const f = fixture('auto');
+    const f = fixture();
     f.regional.mockImplementation(async () => {
       if (failure === 'lost') throw new Error('closed');
       if (failure === 'malformed') return new Response('{');
@@ -131,8 +131,8 @@ it.each(['lost', 'malformed', 'refused', 'bad-exit', 'bad-timeout'])(
     expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/exec'))).toBe(false);
   },
 );
-it('falls back only during supported auto discovery failures before dispatch', async () => {
-  const f = fixture('auto');
+it('falls back only during supported discovery failures before dispatch', async () => {
+  const f = fixture();
   const original = f.control.getMockImplementation()!;
   f.control.mockImplementation(async (url, init) =>
     String(url).endsWith('/access')
@@ -143,37 +143,6 @@ it('falls back only during supported auto discovery failures before dispatch', a
   expect(f.regional).not.toHaveBeenCalled();
   expect(f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(1);
 });
-it.each([{ live: true }, { timeoutMs: 61_000 }, { signal: new AbortController().signal }])(
-  'refuses unsupported strict regional command before any request: %j',
-  async (extra) => {
-    const f = fixture();
-    await expect(f.client.run('bq_owned', command(extra))).rejects.toMatchObject({
-      code: 'unsupported',
-    });
-    expect(f.control).not.toHaveBeenCalled();
-    expect(f.regional).not.toHaveBeenCalled();
-    expect(runArgv).not.toHaveBeenCalled();
-  },
-);
-it('refuses strict files and cancellable eager readiness before dispatch', async () => {
-  const f = fixture();
-  await expect(f.client.files.read('bq_owned', '/file')).rejects.toMatchObject({
-    code: 'unsupported',
-  });
-  await expect(f.client.files.stat('bq_owned', '/file')).rejects.toMatchObject({
-    code: 'unsupported',
-  });
-  await expect(f.client.create({ labels: {} })).rejects.toMatchObject({ code: 'unsupported' });
-  expect(f.control).not.toHaveBeenCalled();
-});
-it('retains the unchanged central HTTP path by default', async () => {
-  const f = fixture('central');
-  await f.client.run('bq_owned', command());
-  expect(f.regional).not.toHaveBeenCalled();
-  expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/access'))).toBe(false);
-  expect(f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(1);
-});
-
 it('sends the negotiated request once over a real loopback HTTP execution transport', async () => {
   const received: Array<{
     authorization: string | undefined;
@@ -204,7 +173,7 @@ it('sends the negotiated request once over a real loopback HTTP execution transp
       apiKey: 'control-only',
       baseUrl: 'https://control.test',
       fetch: f.control,
-      execution: { mode: 'regional', fetch: transport, maxCommands: 2 },
+      execution: { fetch: transport, maxCommands: 2 },
     });
     await client.run('bq_owned', command());
     expect(received).toHaveLength(1);
@@ -222,36 +191,26 @@ it('sends the negotiated request once over a real loopback HTTP execution transp
   }
 });
 
-it('keeps auto streaming commands on the existing central native transport', async () => {
-  const f = fixture('auto');
+it('keeps streaming commands on the existing central native transport', async () => {
+  const f = fixture();
   vi.mocked(runArgv).mockReset().mockResolvedValue({ exitCode: 0, timedOut: false });
   await f.client.run('bq_owned', command({ live: true }));
   expect(runArgv).toHaveBeenCalledOnce();
   expect(f.regional).not.toHaveBeenCalled();
   expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/access'))).toBe(false);
 });
-it.each(['auto', 'regional'] as const)(
-  'requires separate execution transport with custom control fetch: %s',
-  async (mode) => {
-    const f = fixture();
-    const client = nativeSandbox({
-      apiKey: 'control-only',
-      baseUrl: 'https://control.test',
-      fetch: f.control,
-      execution: { mode },
-    });
-    if (mode === 'auto') await client.run('bq_owned', command());
-    else
-      await expect(client.run('bq_owned', command())).rejects.toMatchObject({
-        code: 'unavailable',
-      });
-    expect(f.regional).not.toHaveBeenCalled();
-    expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/access'))).toBe(false);
-    expect(f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(
-      mode === 'auto' ? 1 : 0,
-    );
-  },
-);
+it('uses the API route with a custom control fetch and no execution transport', async () => {
+  const f = fixture();
+  const client = nativeSandbox({
+    apiKey: 'control-only',
+    baseUrl: 'https://control.test',
+    fetch: f.control,
+  });
+  await client.run('bq_owned', command());
+  expect(f.regional).not.toHaveBeenCalled();
+  expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/access'))).toBe(false);
+  expect(f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(1);
+});
 it('runs the first command on the access the create answered with, and returns none of it', async () => {
   const calls: string[] = [];
   const grant = {
@@ -287,7 +246,7 @@ it('runs the first command on the access the create answered with, and returns n
     baseUrl: 'https://control.test',
     fetch: control,
     eagerChecks: false,
-    execution: { mode: 'regional', fetch: regional },
+    execution: { fetch: regional },
   });
   const created = await client.create({ labels: {} });
   expect(JSON.parse(String(control.mock.calls[0]![1]!.body)).access).toEqual({

@@ -2,8 +2,6 @@ import type { AccessDescriptor } from '@briq/public';
 import { BriqApiError } from './errors.js';
 
 export interface ExecutionOptions {
-  /** Central is the default. Auto falls back only during access discovery, before sending a command. */
-  mode?: 'central' | 'auto' | 'regional';
   /** A separate transport for execution origins. Never reuse a control transport's credentials. */
   fetch?: typeof fetch;
   /** Command admissions to reserve together, 1–16. Unused admissions expire. Default: 4,
@@ -28,7 +26,6 @@ export function unknownOutcome(requestId?: string) {
 
 /** Credentials stay within this client's bounded, expiry-aware memory cache. */
 export class ExecutionRouter {
-  private readonly mode: NonNullable<ExecutionOptions['mode']>;
   private readonly transport: typeof fetch | undefined;
   private readonly maxCommands: number;
   private legacyDiscovery = false;
@@ -37,9 +34,6 @@ export class ExecutionRouter {
   private readonly pending = new Map<string, Promise<AccessDescriptor | null>>();
 
   constructor(options: ExecutionOptions | undefined, customControl: boolean) {
-    this.mode = options?.mode ?? 'central';
-    if (!['central', 'auto', 'regional'].includes(this.mode))
-      throw new TypeError('execution mode must be central, auto or regional');
     this.transport = options?.fetch ?? (customControl ? undefined : globalThis.fetch);
     this.maxCommands = options?.maxCommands ?? (customControl ? 1 : 4);
     if (!Number.isSafeInteger(this.maxCommands) || this.maxCommands < 1 || this.maxCommands > 16)
@@ -65,11 +59,7 @@ export class ExecutionRouter {
     id: string,
     discover: (maxCommands?: number) => Promise<unknown>,
   ): Promise<AccessDescriptor | null> {
-    if (this.mode === 'central') return null;
-    if (!this.transport) {
-      if (this.mode === 'auto') return null;
-      throw unavailable();
-    }
+    if (!this.transport) return null;
     const cached = this.take(id);
     if (cached) return cached;
     let pending = this.pending.get(id);
@@ -101,7 +91,7 @@ export class ExecutionRouter {
    * `POST /v1/briqs/{id}/access`. Nothing when commands go through the control API anyway.
    */
   accessRequest(): { version: 1; operations: ['exec']; maxCommands?: number } | undefined {
-    if (this.mode === 'central' || !this.transport || this.createAccessRefused) return undefined;
+    if (!this.transport || this.createAccessRefused) return undefined;
     return {
       version: 1,
       operations: ['exec'],
@@ -120,7 +110,7 @@ export class ExecutionRouter {
    */
   /** Keeps the grants of `ids` only: an answer cannot hand over access to a briq it did not create. */
   seed(access: unknown, ids: readonly string[]) {
-    if (this.mode === 'central' || !this.transport) return;
+    if (!this.transport) return;
     if (!access || typeof access !== 'object') return;
     for (const [id, value] of Object.entries(access)) {
       if (!ids.includes(id)) continue;
@@ -155,7 +145,6 @@ export class ExecutionRouter {
       }
     } catch (error) {
       if (
-        this.mode === 'auto' &&
         error instanceof BriqApiError &&
         ([404, 405, 501].includes(error.status) ||
           (error.status === 503 && error.code === 'provider_error'))

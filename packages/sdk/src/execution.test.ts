@@ -27,7 +27,7 @@ const error = (status: number, code: string) => json({ error: { code, message: c
 afterEach(() => vi.unstubAllGlobals());
 
 describe('synchronous execution routing', () => {
-  it('uses central routes by default without discovery', async () => {
+  it('uses the API route with a custom control fetch and no execution fetch, without discovery', async () => {
     const control = vi.fn<typeof fetch>().mockResolvedValue(json(result));
     expect(await new Briq('control-token', { fetch: control }).exec('bq_one', ['true'])).toEqual(
       result,
@@ -42,7 +42,7 @@ describe('synchronous execution routing', () => {
     const client = new Briq('control-token', {
       baseUrl: 'https://self-hosted.example',
       fetch: control,
-      execution: { mode: 'regional', fetch: execution },
+      execution: { fetch: execution },
     });
     expect(await client.exec('bq_one', ['echo', 'hi'], { env: { NAME: 'value' } })).toEqual(result);
     const [controlUrl, admission] = control.mock.calls[0]!;
@@ -75,37 +75,27 @@ describe('synchronous execution routing', () => {
         String(url).endsWith('/access') ? json(descriptor()) : json(result),
       );
     vi.stubGlobal('fetch', network);
-    await new Briq('control-token', { execution: { mode: 'auto' } }).exec('bq_one', ['true']);
+    await new Briq('control-token', { execution: {} }).exec('bq_one', ['true']);
     expect(network.mock.calls.map(([url]) => String(url))).toEqual([
       'https://api.briq.cloud/v1/briqs/bq_one/access',
       'https://commands.example/v1/briqs/bq_one/exec',
     ]);
   });
 
-  it.each(['auto', 'regional'] as const)(
-    'preserves custom control fetch boundaries in %s mode',
-    async (mode) => {
-      const control = vi.fn<typeof fetch>().mockImplementation(async () => json(result));
-      const external = vi.fn<typeof fetch>();
-      vi.stubGlobal('fetch', external);
-      const call = new Briq('control-token', { fetch: control, execution: { mode } }).exec(
-        'bq_one',
-        ['true'],
-      );
-      if (mode === 'auto') {
-        await expect(call).resolves.toEqual(result);
-        expect(control).toHaveBeenCalledTimes(1);
-        expect(String(control.mock.calls[0]?.[0])).toMatch(/\/exec$/);
-      } else {
-        await expect(call).rejects.toMatchObject({ code: 'regional_unavailable' });
-        expect(control).not.toHaveBeenCalled();
-      }
-      expect(external).not.toHaveBeenCalled();
-    },
-  );
+  it('preserves custom control fetch boundaries', async () => {
+    const control = vi.fn<typeof fetch>().mockImplementation(async () => json(result));
+    const external = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', external);
+    await expect(
+      new Briq('control-token', { fetch: control }).exec('bq_one', ['true']),
+    ).resolves.toEqual(result);
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(String(control.mock.calls[0]?.[0])).toMatch(/\/exec$/);
+    expect(external).not.toHaveBeenCalled();
+  });
 
   it.each([404, 405, 501, 503])(
-    'auto falls back before dispatch on unsupported discovery (%s)',
+    'falls back to the API route before dispatch on unsupported discovery (%s)',
     async (status) => {
       const control = vi
         .fn<typeof fetch>()
@@ -114,10 +104,9 @@ describe('synchronous execution routing', () => {
         );
       const execution = vi.fn<typeof fetch>();
       await expect(
-        new Briq('key', { fetch: control, execution: { mode: 'auto', fetch: execution } }).exec(
-          'bq_one',
-          ['true'],
-        ),
+        new Briq('key', { fetch: control, execution: { fetch: execution } }).exec('bq_one', [
+          'true',
+        ]),
       ).resolves.toEqual(result);
       expect(control).toHaveBeenCalledTimes(2);
       expect(execution).not.toHaveBeenCalled();
@@ -132,10 +121,9 @@ describe('synchronous execution routing', () => {
         .mockImplementation(async () => error(status, 'refused'));
       const execution = vi.fn<typeof fetch>();
       await expect(
-        new Briq('key', { fetch: control, execution: { mode: 'auto', fetch: execution } }).exec(
-          'bq_one',
-          ['true'],
-        ),
+        new Briq('key', { fetch: control, execution: { fetch: execution } }).exec('bq_one', [
+          'true',
+        ]),
       ).rejects.toMatchObject({ status });
       expect(control).toHaveBeenCalledTimes(1);
       expect(execution).not.toHaveBeenCalled();
@@ -163,10 +151,7 @@ describe('synchronous execution routing', () => {
       .mockImplementation(async () => json({ ...descriptor(), ...change }));
     const execution = vi.fn<typeof fetch>();
     await expect(
-      new Briq('key', { fetch: control, execution: { mode: 'auto', fetch: execution } }).exec(
-        'bq_one',
-        ['true'],
-      ),
+      new Briq('key', { fetch: control, execution: { fetch: execution } }).exec('bq_one', ['true']),
     ).rejects.toMatchObject({ code: 'invalid_access' });
     expect(control).toHaveBeenCalledTimes(1);
     expect(execution).not.toHaveBeenCalled();
@@ -203,7 +188,7 @@ describe('synchronous execution routing', () => {
     await expect(
       new Briq('control-token', {
         fetch: control,
-        execution: { mode: 'auto', fetch: execution },
+        execution: { fetch: execution },
       }).exec('bq_one', ['true']),
     ).rejects.toMatchObject({
       code: 'outcome_unknown',
@@ -221,7 +206,7 @@ describe('synchronous execution routing', () => {
     const execution = vi.fn<typeof fetch>().mockImplementation(async () => json(result));
     const client = new Briq('key', {
       fetch: control,
-      execution: { mode: 'regional', fetch: execution },
+      execution: { fetch: execution },
     });
     await Promise.all([client.exec('bq_one', ['true']), client.exec('bq_one', ['true'])]);
     expect(control).toHaveBeenCalledTimes(2);
@@ -243,7 +228,7 @@ describe('synchronous execution routing', () => {
     await expect(
       new Briq('key', {
         fetch: control,
-        execution: { mode: 'regional', fetch: execution },
+        execution: { fetch: execution },
       }).exec('bq_one', ['true']),
     ).rejects.toMatchObject({ code: 'outcome_unknown' });
     expect(cancel).toHaveBeenCalledOnce();
@@ -255,7 +240,7 @@ describe('synchronous execution routing', () => {
     const client = new Briq('control-token', {
       baseUrl: 'https://control.example',
       fetch: control,
-      execution: { mode: 'regional', fetch: execution },
+      execution: { fetch: execution },
     });
     await client.execAsync('bq_one', ['true']);
     expect(String(control.mock.calls[0]?.[0])).toBe('https://control.example/v1/briqs/bq_one/exec');
@@ -279,7 +264,7 @@ describe('bounded reusable execution access', () => {
       execution,
       sdk: new Briq('key', {
         fetch: control,
-        execution: { mode: 'regional', fetch: execution, maxCommands },
+        execution: { fetch: execution, maxCommands },
       }),
     };
   }
@@ -397,7 +382,7 @@ describe('access carried by the create answer', () => {
     ...(access ? { access } : {}),
   });
   const spec = { spec: { image: 'redis:7' } } as never;
-  function setup(mode: 'central' | 'auto' | 'regional', answer: unknown) {
+  function setup(answer: unknown) {
     const control = vi
       .fn<typeof fetch>()
       .mockImplementation(async (url) =>
@@ -411,7 +396,7 @@ describe('access carried by the create answer', () => {
       execution,
       sdk: new Briq('key', {
         fetch: control,
-        execution: { mode, fetch: execution, maxCommands: 4 },
+        execution: { fetch: execution, maxCommands: 4 },
       }),
     };
   }
@@ -420,7 +405,7 @@ describe('access carried by the create answer', () => {
 
   it('ignores a grant for a briq the create did not make', async () => {
     const other = { ...descriptor(), briqId: 'bq_other', token: 'stranger' };
-    const { sdk, control, execution } = setup('auto', created({ bq_other: other }));
+    const { sdk, control, execution } = setup(created({ bq_other: other }));
     await sdk.run(spec);
     await sdk.exec('bq_other', ['true']).catch(() => {});
     expect(control.mock.calls.map(([url]) => String(url)).some((u) => u.endsWith('/access'))).toBe(
@@ -431,7 +416,7 @@ describe('access carried by the create answer', () => {
 
   it('asks for access, keeps it for the first command and never returns it', async () => {
     const grant = { ...descriptor(), token: 'from-create', maxCommands: 4 };
-    const { sdk, control, execution } = setup('auto', created({ bq_one: grant }));
+    const { sdk, control, execution } = setup(created({ bq_one: grant }));
     const run = await sdk.run(spec);
     expect(sentBody(control).access).toEqual({
       version: 1,
@@ -447,14 +432,8 @@ describe('access carried by the create answer', () => {
     );
   });
 
-  it('does not ask when commands go through the control API', async () => {
-    const { sdk, control } = setup('central', created());
-    await sdk.run(spec);
-    expect(sentBody(control)).not.toHaveProperty('access');
-  });
-
   it('asks for its own access when the create answered without any', async () => {
-    const { sdk, control } = setup('regional', created());
+    const { sdk, control } = setup(created());
     await sdk.run(spec);
     await sdk.exec('bq_one', ['true']);
     expect(control.mock.calls.map(([url]) => String(url)).at(-1)).toMatch(/\/access$/);
@@ -462,7 +441,7 @@ describe('access carried by the create answer', () => {
 
   it('drops invalid access instead of using it', async () => {
     const bad = { ...descriptor(), origin: 'http://commands.example', token: 'from-create' };
-    const { sdk, control, execution } = setup('regional', created({ bq_one: bad }));
+    const { sdk, control, execution } = setup(created({ bq_one: bad }));
     await sdk.run(spec);
     await sdk.exec('bq_one', ['true']);
     expect(control).toHaveBeenCalledTimes(2);
@@ -473,7 +452,7 @@ describe('access carried by the create answer', () => {
 
   it('asks for new access once the one from the create has expired', async () => {
     const grant = { ...descriptor(), token: 'from-create' };
-    const { sdk, control, execution } = setup('regional', created({ bq_one: grant }));
+    const { sdk, control, execution } = setup(created({ bq_one: grant }));
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     try {
@@ -496,7 +475,7 @@ describe('access carried by the create answer', () => {
       .mockImplementation(async () => json(created(), 201));
     const sdk = new Briq('key', {
       fetch: control,
-      execution: { mode: 'regional', fetch: vi.fn<typeof fetch>() },
+      execution: { fetch: vi.fn<typeof fetch>() },
     });
     expect((await sdk.run(spec)).ready).toBe(true);
     expect(JSON.parse(String(control.mock.calls[1]![1]!.body))).not.toHaveProperty('access');

@@ -95,21 +95,21 @@ new Briq(apiKey, {
 
 ### Regional synchronous commands
 
+A finite synchronous `exec` goes to the regional origin whenever the server returns scoped
+access, and to the control API's exec route when the server answers that regional access is
+unsupported (before any command is sent). Async commands, files and terminals use the API
+routes. There is nothing to configure: a client with a custom `fetch` and no `execution.fetch`
+never sends its control credentials to an execution origin, so it stays on the API route.
+
 ```ts
 const briq = new Briq(apiKey, {
-  execution: { mode: 'auto' },
+  execution: { fetch: executionFetch, maxCommands: 4 }, // both optional
 });
 ```
 
-The default mode is `central`. `auto` asks the control API for scoped execution access and uses
-the advertised HTTPS origin when supported. `regional` requires that access. These options
-currently apply to `exec` only; async commands, files and terminals retain their existing routes.
-Server support is required. Selecting a mode does not enable a region on the server.
-
-In `auto` and `regional`, `run` also asks for this access in the create request, so the first
-`exec` on a new briq makes no separate access call. Nothing needs to change in your code. Pass
-`{ access: false }` as the second argument of `run` to skip it. A server that does not return
-access leaves the first `exec` to ask as before.
+`run` also asks for this access in the create request, so the first `exec` on a new briq makes
+no separate access call. Pass `{ access: false }` as the second argument of `run` to skip it.
+A server that does not return access leaves the first `exec` to ask as before.
 
 With the standard transport, the client reserves up to four command admissions and reuses them
 in memory until exhausted or expired. Set `execution.maxCommands` to 1 to disable reuse, or to
@@ -118,7 +118,7 @@ credentials never go to disk. A custom control transport defaults to one command
 only when its credential and team context remain fixed for the lifetime of that client.
 
 With a custom control `fetch`, supply a separate `execution.fetch` to use regional access.
-Otherwise `auto` stays central and `regional` refuses. Keep control credentials out of the
+Otherwise commands use the API route. Keep control credentials out of the
 execution transport's defaults. Only the scoped access token is sent to an execution origin.
 
 Access currently reserves one command, so each `exec` obtains fresh access. It is not cached or
@@ -158,7 +158,6 @@ ships its own types. Its one dependency is `ws`, used by the sandbox layer.
 const box = nativeSandbox({
   apiKey,
   eagerChecks: false,
-  execution: { mode: 'auto' },
 });
 await box.run(id, {
   cmd: ['printf', 'hello'], cwd: '/workspace', env: {},
@@ -168,9 +167,7 @@ await box.run(id, {
 
 Regional HTTP supports non-live commands without an abort signal, with timeouts from 1 to 60 seconds.
 The existing argv, environment, stdin and output bounds still apply.
-Streams, acknowledged cancellation and file routing require further transport support.
-`auto` retains central streaming and file behavior. Strict `regional` refuses unsupported operations before command dispatch.
+Streams, files and commands outside these bounds use the API routes.
 
-`eagerChecks` defaults to true. Readiness uses a cancellable stream, so strict regional creation refuses before allocation.
-Set `eagerChecks: false` to skip Python readiness; creation still waits for the sandbox to run.
+`eagerChecks` defaults to true. Set `eagerChecks: false` to skip Python readiness; creation still waits for the sandbox to run.
 Custom control transports need a separate `execution.fetch`. Only execution grants go to execution origins.
