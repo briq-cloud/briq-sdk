@@ -295,7 +295,7 @@ export const fileBytes = (c: FileContent): number =>
 
 export const Healthcheck = z.object({
   cmd: Argv.min(1),
-  intervalMs: z.number().int().min(500).default(2000),
+  intervalMs: z.number().int().min(500).max(4_294_967_295_000).default(2000),
   // Per attempt, five minutes at most. A process still up when it runs out is waited for again,
   // three attempts in all, before the create fails.
   timeoutMs: z.number().int().min(1000).max(300_000).default(60_000),
@@ -322,9 +322,31 @@ export const BriqLabels = rawLabels.refine(
   'labels must fit in 16 KiB of JSON',
 );
 
+/**
+ * Commands that let a running service be copied from memory. `park` runs before the copy is
+ * taken: it closes outbound connections and flushes files. `resume` runs in each copy before its
+ * program carries on: it opens connections again and renews anything unique to one instance.
+ * Both are argv arrays, run as the service's user in its environment. Not generally available.
+ */
+export const CloneHooks = z
+  .object({
+    park: Argv.min(1).describe('Run before the copy is taken, e.g. ["/app/park.sh"]'),
+    resume: Argv.min(1).describe('Run in each copy before its program carries on'),
+    parkTimeoutSeconds: z.number().int().min(1).max(300).optional().describe('Default 30'),
+    resumeTimeoutSeconds: z.number().int().min(1).max(300).optional().describe('Default 30'),
+  })
+  .strict();
+export type CloneHooks = z.infer<typeof CloneHooks>;
+
 export const BriqSpec = z.object({
   name: DnsName,
   image: ImageRef,
+  onExit: z
+    .enum(['retain', 'destroy'])
+    .optional()
+    .describe(
+      'Image runs without a healthcheck only: destroy after the main process finally exits following readiness. Default retain. Export outputs first: destruction removes disks and logs.',
+    ),
   labels: BriqLabels.optional()
     .transform((labels) => (labels && Object.keys(labels).length ? labels : undefined))
     .describe(
@@ -356,6 +378,9 @@ export const BriqSpec = z.object({
     .describe(
       '/dev/kvm in the briq, to run a hypervisor of your own inside it. Every start is a cold boot: no memory is kept while it sleeps',
     ),
+  cloneHooks: CloneHooks.optional().describe(
+    'Lets a template of this running service be sealed and copied from memory (POST /v1/briqs/{id}/templates). Not generally available',
+  ),
   /**
    * Files written into the briq before its process starts, path → content: an app's sources,
    * a config file. What a command that reads them needs from its first second, which a file
@@ -534,6 +559,7 @@ export const Briq = z.object({
     .datetime()
     .nullable()
     .describe('When its current run started (its last run, while it is not running)'),
+  onExit: z.enum(['retain', 'destroy']).optional(),
   sleep: Sleep,
   sleepsAt: z
     .string()
@@ -572,6 +598,14 @@ export const Briq = z.object({
     .describe('Its boot files, by path and size; their content is not returned'),
   /** The briq this one was forked from, when it is a fork. See `ForkCopy`. */
   forkedFrom: z.string().nullable().default(null),
+  /** Where it was placed: a region id, null until it is. Can differ from the team's preferred region. */
+  region: z
+    .string()
+    .nullable()
+    .default(null)
+    .describe(
+      "Where it was placed, a region id from GET /v1/me. Null until it is placed. Can differ from the team's preferred region when that one had no capacity",
+    ),
   /** Its volume, when it has one: kept until the briq is destroyed, grown by a resize. */
   volume: z
     .object({ mount: z.string(), gb: z.number().int() })

@@ -197,7 +197,9 @@ it('cancels an in-flight fallback GET with the boot signal and still cleans up',
   await result;
   expect(f.calls.at(-1)?.method).toBe('DELETE');
 });
-it.each(['lost', 'abort', 'invalid', 'server'])(
+const posts = (f: ReturnType<typeof fixture>) =>
+  f.http.mock.calls.filter(([, init]) => init?.method === 'POST');
+it.each(['abort', 'invalid'])(
   'keeps an ambiguous %s create outcome unknown with no replay or speculative delete',
   async (mode) => {
     const f = fixture();
@@ -205,18 +207,86 @@ it.each(['lost', 'abort', 'invalid', 'server'])(
     const controller = new AbortController();
     f.http.mockImplementation(async (url, init) => {
       if (init?.method !== 'POST') return original(url, init);
-      if (mode === 'abort') controller.abort();
-      if (mode === 'server') return Response.json({}, { status: 503 });
-      if (mode === 'invalid') return Response.json({ briqs: [{ id: 'bq_other' }] });
-      throw new Error('connection lost');
+      if (mode === 'abort') {
+        controller.abort();
+        throw new Error('connection lost');
+      }
+      return Response.json({ briqs: [{ id: 'bq_other' }] });
     });
     await expect(
       f.provider.create({ labels: {}, signal: controller.signal }),
     ).rejects.toMatchObject({ code: 'outcome_unknown' });
-    expect(f.http.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    expect(posts(f)).toHaveLength(1);
     expect(f.http.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(0);
   },
 );
+it.each(['lost', 'server'])(
+  'asks again with the same key after %s answers, then reports an unknown outcome',
+  async (mode) => {
+    const f = fixture();
+    const original = f.http.getMockImplementation()!;
+    f.http.mockImplementation(async (url, init) => {
+      if (init?.method !== 'POST') return original(url, init);
+      if (mode === 'server') return Response.json({}, { status: 503 });
+      throw new Error('connection lost');
+    });
+    const pending = expect(f.provider.create({ labels: {} })).rejects.toMatchObject({
+      code: 'outcome_unknown',
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await pending;
+    const sent = posts(f);
+    expect(sent).toHaveLength(3);
+    const keys = sent.map(
+      ([, init]) => (init?.headers as Record<string, string>)['idempotency-key'],
+    );
+    expect(new Set(keys).size).toBe(1);
+    expect(new Set(sent.map(([, init]) => init?.body)).size).toBe(1);
+    expect(f.http.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(0);
+  },
+);
+it('creates the sandbox when a dropped connection is followed by an answer', async () => {
+  const f = fixture();
+  const original = f.http.getMockImplementation()!;
+  let dropped = 0;
+  f.http.mockImplementation(async (url, init) => {
+    if (init?.method === 'POST' && dropped++ < 2) throw new Error('connection lost');
+    return original(url, init);
+  });
+  const pending = f.provider.create({ labels: {} });
+  await vi.advanceTimersByTimeAsync(2000);
+  await expect(pending).resolves.toBeDefined();
+  expect(posts(f)).toHaveLength(3);
+});
+it.each([
+  ['a replayed server error', { status: 503, headers: { 'idempotent-replayed': 'true' } }],
+  ['a provider error', { status: 502 }, 'provider_error'],
+  ['a refusal', { status: 402 }, 'quota_exceeded'],
+])('does not ask again after %s', async (_name, init, code) => {
+  const f = fixture();
+  const original = f.http.getMockImplementation()!;
+  f.http.mockImplementation(async (url, i) =>
+    i?.method === 'POST'
+      ? Response.json({ error: { code: code ?? 'internal' } }, init)
+      : original(url, i),
+  );
+  await expect(f.provider.create({ labels: {} })).rejects.toBeDefined();
+  expect(posts(f)).toHaveLength(1);
+});
+it('asks again while the first request with the key is still running', async () => {
+  const f = fixture();
+  const original = f.http.getMockImplementation()!;
+  let n = 0;
+  f.http.mockImplementation(async (url, init) =>
+    init?.method === 'POST' && n++ === 0
+      ? Response.json({ error: { code: 'idempotency_in_progress' } }, { status: 409 })
+      : original(url, init),
+  );
+  const pending = f.provider.create({ labels: {} });
+  await vi.advanceTimersByTimeAsync(1000);
+  await expect(pending).resolves.toBeDefined();
+  expect(posts(f)).toHaveLength(2);
+});
 it('reports unknown when owned cleanup cannot be confirmed', async () => {
   const f = fixture('stopped');
   const original = f.http.getMockImplementation()!;
@@ -343,7 +413,10 @@ it.each([
   ['a timeout over the route limit', { live: false, timeoutMs: 60001 }],
   ['a timeout under the route minimum', { live: false, timeoutMs: 999 }],
   ['a variable name the route refuses', { live: false, env: { 'A-B': '1' } }],
-  ['an environment over the route limit', { live: false, env: { A: 'x'.repeat(33000) } }],
+  [
+    'an environment over the route limit',
+    { live: false, env: { A: 'x'.repeat(17000), B: 'x'.repeat(17000) } },
+  ],
   ['a long command line', { live: false, cmd: ['echo', 'x'.repeat(9000)] }],
 ])('stays on the WebSocket for %s', async (_name, over) => {
   const f = await execFixture();

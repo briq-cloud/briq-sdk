@@ -1,3 +1,4 @@
+import { BriqApiError } from './errors.js';
 import { type Command, type CommandResult, bytes, validate } from './native-command.js';
 import { BriqOperationError, fail, refusal, statusCode } from './native-errors.js';
 
@@ -157,6 +158,8 @@ export async function runHttp(
   key: string,
   id: string,
   input: Command,
+  /** Negotiated execution dispatch; the central path retains its original refusal semantics. */
+  regional?: { send(body: object): Promise<Response> },
 ): Promise<CommandResult> {
   validate(input);
   const body = {
@@ -168,20 +171,29 @@ export async function runHttp(
   };
   let res: Response;
   try {
-    res = await fetcher(`${base}/v1/briqs/${encodeURIComponent(id)}/exec`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${key}`,
-        'content-type': 'application/json',
-        accept: 'application/json',
-      },
-      body: JSON.stringify(body),
-      // A deadline for this call, past the command's own: the shared client's 30 s would cut a
-      // command that has 60.
-      signal: AbortSignal.timeout(input.timeoutMs + ROUND_TRIP_MS),
-    });
+    res = regional
+      ? await regional.send(body)
+      : await fetcher(`${base}/v1/briqs/${encodeURIComponent(id)}/exec`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${key}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(body),
+          // A deadline for this call, past the command's own: the shared client's 30 s would cut a
+          // command that has 60.
+          signal: AbortSignal.timeout(input.timeoutMs + ROUND_TRIP_MS),
+        });
   } catch (error) {
+    if (regional && error instanceof BriqApiError && error.code === 'regional_unavailable')
+      throw fail('unavailable', 'Regional command access expired before dispatch');
     throw neverSent(error) ? fail('unavailable', 'Briq command stream unavailable') : unconfirmed();
+  }
+  if (!res.ok && regional) {
+    // No regional status currently proves that the command was never dispatched.
+    res.body?.cancel().catch(() => {});
+    throw unconfirmed();
   }
   if (!res.ok) {
     const said: Said = {};

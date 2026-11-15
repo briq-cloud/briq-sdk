@@ -17,6 +17,12 @@ export interface PlanLimits {
    * follows the team's plan: after an upgrade the same key runs more.
    */
   defaultKeyConcurrentBriqs: number;
+  /** Requests to create a sandbox, service or fork that one key may make in a minute. */
+  createsPerMinute: number;
+  /** API requests that one key may make in a minute, command executions included. */
+  requestsPerMinute: number;
+  /** Command streams (shell and exec WebSockets) a team may hold open at once. */
+  maxExecStreams: number;
   /** Memory in GB summed over the team's live sandboxes and services; stopped and sleeping ones do not count. */
   maxMemoryGb: number;
   /** People in one team, the owner included. A pending invitation holds a seat. */
@@ -58,6 +64,9 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
   hobby: {
     label: 'Hobby',
     maxConcurrentBriqs: 5,
+    createsPerMinute: 30,
+    requestsPerMinute: 300,
+    maxExecStreams: 16,
     defaultKeyConcurrentBriqs: 5,
     maxMemoryGb: 16,
     maxMembers: 1,
@@ -72,7 +81,10 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
   pro: {
     label: 'Pro',
     maxConcurrentBriqs: 50,
-    defaultKeyConcurrentBriqs: 10,
+    createsPerMinute: 50,
+    requestsPerMinute: 1500,
+    maxExecStreams: 50,
+    defaultKeyConcurrentBriqs: 50,
     maxMemoryGb: 80,
     maxMembers: 5,
     sizes: Size.options,
@@ -86,7 +98,10 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
   team: {
     label: 'Team',
     maxConcurrentBriqs: 200,
-    defaultKeyConcurrentBriqs: 20,
+    createsPerMinute: 200,
+    requestsPerMinute: 5000,
+    maxExecStreams: 200,
+    defaultKeyConcurrentBriqs: 200,
     maxMemoryGb: 256,
     maxMembers: 20,
     sizes: Size.options,

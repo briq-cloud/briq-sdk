@@ -1,4 +1,6 @@
+import { type ExecutionOptions, ExecutionRouter } from './execution.js';
 import { Briq, type BriqRecord, type RunResult } from './index.js';
+import { validate } from './native-command.js';
 import { BriqOperationError, fail, safe, statusCode } from './native-errors.js';
 import { type OutputChunk, runArgv } from './native-exec.js';
 import { files } from './native-files.js';
@@ -15,6 +17,8 @@ export interface NativeOptions {
    */
   stack?: string;
   fetch?: typeof fetch;
+  /** Opt-in routing for finite, non-streaming HTTP commands only. */
+  execution?: ExecutionOptions;
   image?: string;
   marker?: string;
   /** Default `small`. A benchmark seed exists per size, so only these two are offered. */
@@ -53,6 +57,8 @@ export interface ExecInput {
   timeoutMs: number;
   stdin?: string;
   signal?: AbortSignal;
+  /** False permits buffered output; omission and true preserve streaming. */
+  streaming?: boolean;
   onChunk(chunk: OutputChunk): void;
 }
 export const SUPPORTED_IMAGE = 'ghcr.io/briq-cloud/sandbox:latest';
@@ -61,6 +67,9 @@ const KEY = 'briq/opencore-key';
 const BOOT_TIMEOUT_MS = 75000;
 // Leave room for the response inside the HTTP transport's 30s deadline.
 const CREATE_WAIT_MS = 25000;
+// Attempts at the create call in all, and the pause before the first retry (doubled each time).
+const CREATE_ATTEMPTS = 3;
+const CREATE_RETRY_PAUSE_MS = 500;
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -163,6 +172,16 @@ export function nativeSandbox(options: NativeOptions) {
   const httpNoDeadline: typeof fetch = (url, init) =>
     (options.fetch ?? fetch)(url, { ...init, redirect: 'error' });
   const client = new Briq(options.apiKey, { baseUrl: origin, fetch: http });
+  // Classify the caller's transport, not the wrapper we supply to the control client.
+  const execution = new ExecutionRouter(options.execution, options.fetch !== undefined);
+  const strictRegional = options.execution?.mode === 'regional';
+  const requireCentral = () => {
+    if (strictRegional)
+      throw fail(
+        'unsupported',
+        'Regional execution supports only finite non-streaming HTTP commands',
+      );
+  };
   const managedIds = new Set<string>();
   async function destroyKnown(id: string) {
     let current: BriqRecord;
@@ -219,17 +238,38 @@ export function nativeSandbox(options: NativeOptions) {
   /**
    * A command over the HTTP client that created the sandbox when nothing needs the stream
    * (`viaHttp`: `live: false`, no signal, 1 to 60 s), else over the WebSocket. Same result either
-   * way. Every caller gets it through `live`, which defaults to the stream: `exec` keeps it, since
-   * its `onChunk` is a streaming contract; the SDK's own collectors set `live: false`.
+   * way. `live` defaults to the stream. `exec` forwards an explicit `streaming: false` collector
+   * hint; the SDK's own collectors set `live: false`.
    */
-  const run = async (id: string, input: Parameters<typeof runArgv>[3]) => {
+  const centralRun = async (id: string, input: Parameters<typeof runArgv>[3]) => {
     await managed(id);
     if (viaHttp(input)) return runHttp(httpNoDeadline, origin, options.apiKey, id, input);
     return runArgv(origin, options.apiKey, id, input);
   };
+  const run = async (id: string, input: Parameters<typeof runArgv>[3]) => {
+    validate(input);
+    if (!viaHttp(input)) {
+      requireCentral();
+      return centralRun(id, input);
+    }
+    await managed(id);
+    const access = await safe(() =>
+      execution.access(id, (maxCommands) => client.executionAccess(id, maxCommands)),
+    );
+    if (!access) return runHttp(httpNoDeadline, origin, options.apiKey, id, input);
+    try {
+      return await runHttp(httpNoDeadline, origin, options.apiKey, id, input, {
+        send: (body) => execution.send(access, `/v1/briqs/${encodeURIComponent(id)}/exec`, body),
+      });
+    } catch (error) {
+      execution.invalidate(id, access.token);
+      throw error;
+    }
+  };
   const exec = (id: string, input: ExecInput) =>
     run(id, {
       cmd: ['sh', '-c', input.command],
+      ...(input.streaming === undefined ? {} : { live: input.streaming }),
       cwd: input.cwd,
       env: input.env,
       timeoutMs: input.timeoutMs,
@@ -254,6 +294,8 @@ export function nativeSandbox(options: NativeOptions) {
     keyMode: 'best-effort',
     capabilities: new Set<never>(),
     async create(input: CreateInput) {
+      // Eager readiness requires a cancellable stream, which regional HTTP cannot acknowledge.
+      if (eager) requireCentral();
       for (const field of ['idleTimeoutMs', 'timeoutMs', 'from'] as const)
         if (input[field] !== undefined)
           throw fail('unsupported', `Briq cannot enforce requested ${field}`);
@@ -281,8 +323,10 @@ export function nativeSandbox(options: NativeOptions) {
       const name = input.name ?? `oc-${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`;
       if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 32)
         throw fail('invalid_argument', 'Invalid sandbox name');
+      const access = execution.accessRequest();
       const request = {
         stack,
+        ...(access ? { access } : {}),
         wait: true,
         waitTimeoutMs: CREATE_WAIT_MS,
         spec: {
@@ -311,31 +355,63 @@ export function nativeSandbox(options: NativeOptions) {
         fetch: (url, init) => http(url, { ...init, signal: bootSignal }),
       });
       let result: RunResult;
-      try {
-        // One create dispatch. No SDK create retries after a potentially applied request.
-        const response = await http(`${origin}/v1/briqs`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${options.apiKey}`,
-            'content-type': 'application/json',
-            'idempotency-key': crypto.randomUUID(),
-          },
-          body: JSON.stringify(request),
-          signal: bootSignal,
-        });
-        if (!response.ok)
-          throw fail(
-            response.status >= 500 || response.status === 409
-              ? 'outcome_unknown'
-              : statusCode(response.status),
-            'Briq creation request failed',
-          );
-        result = (await response.json()) as RunResult;
-      } catch (error) {
-        if (error instanceof BriqOperationError) throw error;
-        throw fail(
-          'outcome_unknown',
-          'Briq creation outcome unknown; inspect provider resources before retrying',
+      // One key and one body for every attempt: the API makes the briq once however many arrive,
+      // and answers a repeat with the first answer, so asking again is safe.
+      const idempotencyKey = crypto.randomUUID();
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const response = await http(`${origin}/v1/briqs`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${options.apiKey}`,
+              'content-type': 'application/json',
+              'idempotency-key': idempotencyKey,
+            },
+            body: JSON.stringify(request),
+            signal: bootSignal,
+          });
+          if (response.ok) {
+            const answer = (await response.json()) as RunResult & { access?: unknown };
+            // The first command's access, kept in memory for it and out of everything returned.
+            execution.seed(
+              answer.access,
+              answer.briqs.map((b) => b.id),
+            );
+            const { access: _grant, ...rest } = answer;
+            result = rest;
+            break;
+          }
+          // A replayed answer is final, as is any refusal. Only a gateway error (502, 503, 504,
+          // but not a provider's own) or a request still running is asked again.
+          const replayed = response.headers.get('idempotent-replayed') === 'true';
+          const code = await response
+            .json()
+            .then((b) => (b as { error?: { code?: string } }).error?.code)
+            .catch(() => undefined);
+          const again =
+            !replayed &&
+            (([502, 503, 504].includes(response.status) && code !== 'provider_error') ||
+              response.status === 503 ||
+              code === 'idempotency_in_progress');
+          if (!again || attempt >= CREATE_ATTEMPTS)
+            throw fail(
+              response.status >= 500 || response.status === 409
+                ? 'outcome_unknown'
+                : statusCode(response.status),
+              'Briq creation request failed',
+            );
+        } catch (error) {
+          if (error instanceof BriqOperationError) throw error;
+          // No answer at all: ask again unless the boot budget is spent or the caller cancelled.
+          if (bootSignal.aborted || attempt >= CREATE_ATTEMPTS)
+            throw fail(
+              'outcome_unknown',
+              'Briq creation outcome unknown; inspect provider resources before retrying',
+            );
+        }
+        await sleep(
+          Math.max(0, Math.min(CREATE_RETRY_PAUSE_MS * 2 ** (attempt - 1), until - Date.now())),
+          bootSignal,
         );
       }
       const row = result.briqs?.length === 1 ? result.briqs[0] : undefined;
@@ -426,7 +502,14 @@ export function nativeSandbox(options: NativeOptions) {
     },
     exec,
     run,
-    files: files(client, managed, run),
+    files: files(
+      client,
+      async (id) => {
+        requireCentral();
+        await managed(id);
+      },
+      centralRun,
+    ),
     async previewUrl(id: string, port: number) {
       await managed(id);
       const preview = await safe(() => client.expose(id, port, 'private'));
