@@ -15,6 +15,20 @@ describe('stack file', () => {
       }).ok,
     ).toBe(false);
   });
+  it('keeps ttl and restart on an image service and refuses them on a recipe', () => {
+    const image = parseStackFile({
+      stack: 'batch',
+      services: { job: { image: 'alpine:3', ttl: '2h', restart: 'never' } },
+    });
+    expect(image.ok && image.file.services.job).toMatchObject({ ttl: '2h', restart: 'never' });
+    for (const field of [{ ttl: '2h' }, { restart: 'never' }])
+      expect(
+        parseStackFile({ stack: 'batch', services: { db: { recipe: 'redis', ...field } } }).ok,
+      ).toBe(false);
+    expect(
+      parseStackFile({ stack: 'batch', services: { job: { image: 'alpine:3', ttl: '1m' } } }).ok,
+    ).toBe(false);
+  });
   it('reads a recipe with the fields it changes, and an image with its settings', () => {
     const r = parseStackFile({
       stack: 'shop',
@@ -38,6 +52,37 @@ describe('stack file', () => {
       cmd: ['sh', '-c', 'npm start'],
       env: { PORT: '3000', DEBUG: 'false', KEY: { secret: 'KEY' } },
     });
+  });
+
+  it('takes a named volume on an image service', () => {
+    const volume = { mount: '/work', gb: 20, from: 'deps-api', publish: true };
+    const image = parseStackFile({
+      stack: 'app',
+      services: { worker: { image: 'ghcr.io/acme/app:24', volume } },
+    });
+    expect(image.ok && image.file.services.worker).toMatchObject({ volume });
+  });
+
+  it('refuses a volume name outside the rule, and a recipe volume that is not a size', () => {
+    const named = parseStackFile({
+      stack: 'app',
+      services: { worker: { image: 'alpine', volume: { mount: '/work', from: 'deps/api' } } },
+    });
+    expect(!named.ok && named.problems.join('\n')).toMatch(
+      /services\.worker\.volume\.from: must be lowercase letters/,
+    );
+    for (const volume of [
+      { gb: 2, from: 'deps-api' },
+      { gb: 2, publish: true },
+    ]) {
+      const recipe = parseStackFile({
+        stack: 'app',
+        services: { db: { recipe: 'postgres', volume } },
+      });
+      expect(!recipe.ok && recipe.problems.join('\n')).toMatch(
+        /services\.db\.volume: a recipe takes volume: \{ gb \} only/,
+      );
+    }
   });
 
   it('says every problem, by path', () => {

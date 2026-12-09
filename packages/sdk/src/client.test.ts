@@ -48,6 +48,31 @@ describe('Briq client', () => {
       'Bearer bq_live_x',
     );
   });
+  it('sends list filters and a page, a label or state once each', async () => {
+    const urls: string[] = [];
+    const c = new Briq('k', {
+      baseUrl: 'http://api.test',
+      fetch: fakeFetch((url) => {
+        urls.push(url);
+        return { status: 200, body: { briqs: [], costLine: 'c', nextCursor: 'n' } };
+      }),
+    });
+    const page = await c.list({
+      name: 'a b',
+      state: ['running', 'error'],
+      labels: { env: 'x=y', owner: '' },
+      limit: 5,
+      cursor: 'abc',
+    });
+    expect(urls[0]).toBe(
+      'http://api.test/v1/briqs?name=a%20b&state=running&state=error&label=env%3Dx%3Dy&label=owner%3D&limit=5&cursor=abc',
+    );
+    expect(page.nextCursor).toBe('n');
+    await c.list({ state: 'stopped' });
+    expect(urls[1]).toBe('http://api.test/v1/briqs?state=stopped');
+    await expect(c.list({ labels: { 'a=b': 'c' } })).rejects.toThrow('label "a=b"');
+    expect(urls).toHaveLength(2);
+  });
   it('keeps an id one path segment, whatever it contains', async () => {
     const urls: string[] = [];
     const c = new Briq('k', {
@@ -86,6 +111,21 @@ describe('Briq client', () => {
       secrets: { K: 'v' },
       wait: false,
     });
+  });
+  it.each([
+    { spec: { image: 'alpine:3', egress: { hosts: [] } } },
+    { recipe: 'node', egress: { hosts: ['api.example.com'] } },
+  ])('forwards run egress policy unchanged: %j', async (input) => {
+    let body: unknown;
+    const c = new Briq('k', {
+      baseUrl: 'http://api.test',
+      fetch: fakeFetch((_url, init) => {
+        body = JSON.parse(String(init.body));
+        return { status: 200, body: { briqs: [], outputs: {}, costLine: 'c' } };
+      }),
+    });
+    await c.run(input);
+    expect(body).toEqual(input);
   });
   it.each([
     { image: 'ubuntu:24.04' },
@@ -426,4 +466,30 @@ it('sends wait only when requested on stop and both destroy forms', async () => 
     'https://api.test/v1/briqs/bq_one?wait=false',
     'https://api.test/v1/stacks/my%20stack?wait=true',
   ]);
+});
+
+it('destroys without publishing, and manages volumes one path segment each', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const client = new Briq('key', {
+    baseUrl: 'https://api.test',
+    fetch: fakeFetch((url, init) => {
+      calls.push({ url, init });
+      return { status: 200, body: { volumes: [] } };
+    }),
+  });
+  await client.destroy('bq_one', { publish: false });
+  await client.destroy('bq_one', { wait: false, publish: false });
+  await client.volumes.list();
+  await client.volumes.get('vol_1/../x');
+  await client.volumes.update('vol_1', { idleDays: 3 });
+  await client.volumes.delete('vol_1');
+  expect(calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
+    'DELETE https://api.test/v1/briqs/bq_one?publish=false',
+    'DELETE https://api.test/v1/briqs/bq_one?wait=false&publish=false',
+    'GET https://api.test/v1/volumes',
+    'GET https://api.test/v1/volumes/vol_1%2F..%2Fx',
+    'PATCH https://api.test/v1/volumes/vol_1',
+    'DELETE https://api.test/v1/volumes/vol_1',
+  ]);
+  expect(JSON.parse(String(calls[4]?.init.body))).toEqual({ idleDays: 3 });
 });

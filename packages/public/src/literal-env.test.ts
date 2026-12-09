@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { BriqSpec, EnvValue } from './briq.js';
+import { Briq, BriqSpec, EnvValue } from './briq.js';
+import { parseStackFile } from './stack-file.js';
 it('accepts literal-only markers and exact supplied values', () => {
   for (const value of ['', ' \n雪\t ', '{{briq:missing}} {{secret:missing}} {{self:host}}'])
     expect(EnvValue.parse({ secret: 'constructor', value, literal: true })).toEqual({
@@ -21,6 +22,30 @@ it('accepts literal-only markers and exact supplied values', () => {
   ])
     expect(EnvValue.safeParse({ secret: 'S', ...extra }).success).toBe(false);
   expect(EnvValue.safeParse({ secret: 'S', value: '{{briq:missing}}' }).success).toBe(false);
+});
+it('takes readsBootSecrets as a promise that is true or left out, on a spec, a status and a stack service', () => {
+  const spec = {
+    name: 'box',
+    image: 'alpine',
+    env: { T: { secret: 'T', value: 'v', scope: 'boot' } },
+  };
+  expect(BriqSpec.parse({ ...spec, readsBootSecrets: true }).readsBootSecrets).toBe(true);
+  expect(BriqSpec.parse(spec)).not.toHaveProperty('readsBootSecrets');
+  expect(BriqSpec.safeParse({ ...spec, readsBootSecrets: false }).success).toBe(false);
+  expect(BriqSpec.safeParse({ ...spec, readsBootSecrets: 'true' }).success).toBe(false);
+  expect(Briq.shape.readsBootSecrets.safeParse(true).success).toBe(true);
+  expect(Briq.shape.readsBootSecrets.safeParse(false).success).toBe(false);
+  const file = parseStackFile({
+    stack: 'worker',
+    services: { job: { image: 'alpine', env: spec.env, readsBootSecrets: true } },
+  });
+  expect(file.ok && file.file.services.job).toMatchObject({ readsBootSecrets: true });
+  expect(
+    parseStackFile({
+      stack: 'worker',
+      services: { db: { recipe: 'redis', readsBootSecrets: true } },
+    }).ok,
+  ).toBe(false);
 });
 it('preserves raw own prototype-like keys and uses OS env-name constraints', () => {
   const env = JSON.parse(

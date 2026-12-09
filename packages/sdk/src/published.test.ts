@@ -218,8 +218,18 @@ describe('what the SDK publishes', () => {
     beforeAll(() => {
       writeFileSync(
         join(installed, 'use.ts'),
-        `import { Briq, BriqApiError, type BriqRecord, type RunInput, type RunResult } from '@briq-cloud/sdk';
+        `import {
+  Briq,
+  BriqApiError,
+  type BriqRecord,
+  type RunInput,
+  type RunResult,
+  type TeamVolume,
+  type TeamVolumeUpdate,
+} from '@briq-cloud/sdk';
 const briq = new Briq('bk_test');
+const update: TeamVolumeUpdate = { idleDays: 3 };
+const volume: Promise<TeamVolume> = briq.volumes.update('vol_1', update);
 const input: RunInput = { recipe: 'postgres' };
 const run: Promise<RunResult> = briq.run(input);
 async function state(): Promise<BriqRecord['state']> {
@@ -229,7 +239,7 @@ async function state(): Promise<BriqRecord['state']> {
 // A wrong state is an error, so the record's type is real and not any.
 // @ts-expect-error
 const wrong: BriqRecord['state'] = 'no-such-state';
-export { BriqApiError, state, wrong };
+export { BriqApiError, state, volume, wrong };
 `,
       );
       writeFileSync(

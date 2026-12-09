@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { BriqSpec, DnsName, EndpointProtocol, ExposeMode, RecipeFields } from './briq.js';
+import {
+  BriqSpec,
+  DnsName,
+  EndpointProtocol,
+  ExposeMode,
+  RecipeFields,
+  VolumeSpecIn,
+} from './briq.js';
 import { Sleep } from './sleep.js';
 
 /**
@@ -64,7 +71,11 @@ export type RecipeService = z.infer<typeof RecipeService>;
 
 /** A service from any OCI image: a `BriqSpec` without its name, which is the service's key. */
 export const ImageService = BriqSpec.omit({ name: true, sleep: true, expose: true })
-  .extend({ sleep: ServiceSleep, expose: ServiceExpose.optional() })
+  .extend({
+    sleep: ServiceSleep,
+    expose: ServiceExpose.optional(),
+    volume: VolumeSpecIn.optional(),
+  })
   .strict();
 export type ImageService = z.infer<typeof ImageService>;
 

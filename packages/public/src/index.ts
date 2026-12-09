@@ -1,6 +1,9 @@
 export * from './access.js';
+export * from './blocks.js';
 export * from './exec-wire.js';
 export * from './briq.js';
+export * from './egress.js';
+export * from './sandbox-status.js';
 export * from './money.js';
 export * from './plans.js';
 export * from './policy.js';
@@ -8,6 +11,7 @@ export * from './refs.js';
 export * from './secrets.js';
 export * from './sizes.js';
 export * from './sleep.js';
+export * from './ttl.js';
 export * from './slug.js';
 export * from './stack-file.js';
 export * from './support.js';

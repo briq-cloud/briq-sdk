@@ -1,7 +1,9 @@
 import { z } from 'zod';
+import { EgressPolicy } from './egress.js';
 import { refsIn } from './refs.js';
 import { Size } from './sizes.js';
 import { Sleep } from './sleep.js';
+import { Ttl } from './ttl.js';
 
 /**
  * DNS-safe name: lowercase, digits, single dashes between runs, 1-32 chars. At most 32, so a
@@ -14,6 +16,19 @@ export const DnsName = z
   .regex(
     /^[a-z0-9]+(?:-[a-z0-9]+)*$/,
     'must be lowercase letters, digits and single dashes between them',
+  );
+
+/**
+ * A team volume name: lowercase letters and digits in runs joined by single dots or dashes, 1-63
+ * chars. No slash, underscore or space, so a name never looks like a `vol_…` id.
+ */
+export const VolumeName = z
+  .string()
+  .min(1)
+  .max(63)
+  .regex(
+    /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/,
+    'must be lowercase letters, digits, and single dots or dashes between them',
   );
 
 export const ImageRef = z
@@ -57,7 +72,16 @@ export type BriqState = z.infer<typeof BriqState>;
  * ending (a crash, a command that ran to completion): starting it again would only repeat that,
  * so it stays stopped until someone fixes the cause and calls start.
  */
-export const StopReason = z.enum(['idle', 'cap', 'credits', 'user', 'provider', 'exited']);
+export const StopReason = z.enum([
+  'idle',
+  'cap',
+  'credits',
+  'user',
+  'provider',
+  'exited',
+  'blocked',
+  'abuse_suspended',
+]);
 export type StopReason = z.infer<typeof StopReason>;
 /**
  * The last time a briq's main process ended on its own: not stopped by briq, but exited or killed.
@@ -108,10 +132,15 @@ export const toArgv = (c: Command): string[] => (typeof c === 'string' ? ['sh', 
  * and its `scope` when it has one.
  *
  * `scope: "boot"` keeps the secret out of the machine's environment, which every `briq_exec`
- * inherits. It reaches the briq as a file the recipe's boot script reads for its steps (a clone,
- * an install from a private registry) and deletes before the process starts: the code, and any
- * command run later, cannot read it. Only a recipe with a boot script takes one (the language
- * recipes, the sandbox); an image's own command has nothing that reads the file.
+ * inherits. It reaches the briq as a file, `/briq/secrets/<VARIABLE>`. A recipe's boot script
+ * reads it for its steps (a clone, an install from a private registry) and deletes it before the
+ * process starts: it is no longer at that path or in the environment the code and any later
+ * command run in. An image's own command
+ * takes one only when the spec says `readsBootSecrets: true`: that command must read the values it
+ * needs, remove every file there at every start and start its work only after that succeeds.
+ * briq cannot check that or enforce it, and removing a file is not erasing it
+ * (`BriqSpec.readsBootSecrets`). The value comes with the spec on an image, never
+ * generated.
  *
  * `hosts` makes a secret of this briq's own that it never holds: the value is given here and
  * stored for this briq, its environment gets a placeholder, and the team's credential gateway
@@ -226,9 +255,121 @@ export const viaCredentialGateway = (v: EnvValue | undefined) =>
 /** A volume's size when the spec does not say: small, since a team's plan bounds the disk it holds. */
 export const DEFAULT_VOLUME_GB = 2;
 
-export const VolumeSpec = z.object({
+export const VolumeMissReason = z.enum([
+  'new',
+  'capacity',
+  'busy',
+  'stack',
+  'size',
+  'host_unavailable',
+  'expired',
+  'lost',
+  'unsupported',
+]);
+export type VolumeMissReason = z.infer<typeof VolumeMissReason>;
+
+/** A named volume's current state. Pending and lost volumes hold no billable disk. */
+export const TeamVolumeState = z.enum(['pending', 'live', 'deleting', 'deleted', 'lost']);
+export type TeamVolumeState = z.infer<typeof TeamVolumeState>;
+
+export const MIN_VOLUME_IDLE_DAYS = 1;
+export const MAX_VOLUME_IDLE_DAYS = 30;
+
+/** The team-scoped view of a named volume; its host and runtime generation stay private. */
+export const TeamVolume = z.object({
+  id: z.string().describe('The volume id, vol_…'),
+  name: z.string().describe('The name briqs start from it by: `volume.from`'),
+  gb: z
+    .number()
+    .int()
+    .describe(
+      'Its size in GB, counted as disk held from its first publish until it is deleted or lost',
+    ),
+  region: z.string().describe('The region it lives in'),
+  generation: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('How many times it was published; 0 before the first publish'),
+  state: TeamVolumeState.describe(
+    'pending: named by a briq, nothing published yet. live: a published copy that briqs start from. lost: its host no longer has it, the next briq starts empty. deleting: being removed. deleted: gone',
+  ),
+  idleDays: z
+    .number()
+    .int()
+    .min(MIN_VOLUME_IDLE_DAYS)
+    .max(MAX_VOLUME_IDLE_DAYS)
+    .describe('Days without a restore or a publish before it is deleted'),
+  lastUsedAt: z.string().describe('When a briq last restored or published it'),
+  expiresAt: z
+    .string()
+    .nullable()
+    .describe('When the idle limit deletes it. Null while a briq is attached or it is deleting'),
+  briqs: z.array(z.string()).describe('The briqs attached to it now, as their ids'),
+  publishedBy: z.string().nullable().describe('The briq whose volume is its current copy'),
+  publishedAt: z.string().nullable().describe('When the current copy was published'),
+  deletedAt: z.string().nullable().default(null).describe('When its deletion was confirmed'),
+});
+export type TeamVolume = z.infer<typeof TeamVolume>;
+
+export const TeamVolumeUpdate = z
+  .object({
+    idleDays: z
+      .number()
+      .int()
+      .min(MIN_VOLUME_IDLE_DAYS)
+      .max(MAX_VOLUME_IDLE_DAYS)
+      .describe('Days without a restore or a publish before the volume is deleted'),
+  })
+  .strict();
+export type TeamVolumeUpdate = z.infer<typeof TeamVolumeUpdate>;
+
+/** Why a briq that asked to publish did not become its volume's head. */
+export const VolumePublishReason = z.enum(['unclean', 'refused', 'skipped', 'stale', 'deleting']);
+export type VolumePublishReason = z.infer<typeof VolumePublishReason>;
+
+/** What happened to a briq's `publish` once it was destroyed. */
+export const VolumePublished = z.object({
+  generation: z
+    .number()
+    .int()
+    .nonnegative()
+    .nullable()
+    .describe('The generation the volume reached, or null when this briq did not become its head'),
+  reason: VolumePublishReason.optional().describe(
+    'Why not. unclean: no clean stop. refused: the host refused or could not publish. skipped: the briq started empty by placement, exited non-zero under onExit destroy, or was destroyed with publish false. stale: a later publish already held the head, or this briq started before the volume moved host. deleting: the volume was being deleted',
+  ),
+});
+export type VolumePublished = z.infer<typeof VolumePublished>;
+
+/** What a briq got when it asked to restore a named volume. */
+export const VolumeAttachment = z.object({
+  volume: z.string().nullable(),
+  name: z.string(),
+  generation: z.number().int().nonnegative().nullable(),
+  restored: z.boolean(),
+  reason: VolumeMissReason.optional(),
+  published: VolumePublished.optional().describe(
+    'Set once the briq is destroyed, when it asked to publish: the generation it became, or why it did not',
+  ),
+});
+export type VolumeAttachment = z.infer<typeof VolumeAttachment>;
+
+export const VolumeGb = z.number().int().min(1).max(500).default(DEFAULT_VOLUME_GB);
+
+const VolumeFromDescription =
+  'Start from the head of this team volume name, for example "deps-linux-x64". Lowercase letters, digits, dots and dashes, up to 63. An unknown name starts empty';
+
+const VolumeFields = z.object({
   mount: z.string().startsWith('/').max(255),
-  gb: z.number().int().min(1).max(500).default(DEFAULT_VOLUME_GB),
+  gb: VolumeGb,
+  /** A team volume name; an unknown name starts empty. */
+  from: z.string().min(1).max(512).optional().describe(VolumeFromDescription),
+  /** Make this briq's volume the named volume's next head after a clean stop. */
+  publish: z
+    .boolean()
+    .optional()
+    .describe('Publish this volume after a clean stop. Requires from; defaults to false'),
   /**
    * `never`: what is on this volume stays on it. A fork of the briq is refused and the provider
    * keeps no backup of it. For a volume that holds sign-ins, which a copy would let two machines
@@ -241,6 +382,32 @@ export const VolumeSpec = z.object({
       '"never": no fork of the briq and no backup of the volume, for one that holds sign-ins',
     ),
 });
+
+const checkVolume = (volume: z.infer<typeof VolumeFields>, ctx: z.RefinementCtx) => {
+  if (volume.publish && !volume.from)
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['publish'],
+      message: 'publish requires from',
+    });
+  if (volume.copy === 'never' && (volume.from !== undefined || volume.publish !== undefined))
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['from'],
+      message: 'copy never cannot be combined with from or publish',
+    });
+};
+
+/**
+ * A volume as it is stored and read back. `from` is any string: a briq made under an older rule
+ * keeps working, so `VolumeName` is not checked here.
+ */
+export const VolumeSpec = VolumeFields.superRefine(checkVolume);
+
+/** A volume as a caller sends it: `from` must be a `VolumeName`. */
+export const VolumeSpecIn = VolumeFields.extend({
+  from: VolumeName.optional().describe(VolumeFromDescription),
+}).superRefine(checkVolume);
 
 /** Ports a spec may declare. Exposing a port it does not declare adds it, up to this. */
 export const MAX_SPEC_PORTS = 32;
@@ -341,12 +508,20 @@ export type CloneHooks = z.infer<typeof CloneHooks>;
 export const BriqSpec = z.object({
   name: DnsName,
   image: ImageRef,
+  egress: EgressPolicy.optional(),
   onExit: z
     .enum(['retain', 'destroy'])
     .optional()
     .describe(
       'Image runs without a healthcheck only: destroy after the main process finally exits following readiness. Default retain. Export outputs first: destruction removes disks and logs.',
     ),
+  restart: z
+    .enum(['on-failure', 'never'])
+    .optional()
+    .describe(
+      'What happens when the main process exits on its own with a failure. on-failure (the default): it is started again, up to three times in a row. never: it is not; the briq stops (or is destroyed, with onExit destroy) after the first exit. A clean exit is never restarted',
+    ),
+  ttl: Ttl.optional(),
   labels: BriqLabels.optional()
     .transform((labels) => (labels && Object.keys(labels).length ? labels : undefined))
     .describe(
@@ -381,6 +556,30 @@ export const BriqSpec = z.object({
   cloneHooks: CloneHooks.optional().describe(
     'Lets a template of this running service be sealed and copied from memory (POST /v1/briqs/{id}/templates). Not generally available',
   ),
+  /**
+   * The promise an image run makes to hold a boot-only secret (`env` value with
+   * `scope: "boot"`): the command it runs (the image's, with its `entrypoint` and `cmd`) reads
+   * the values it needs from `/briq/secrets/<VARIABLE>`, removes every file there at every start
+   * and starts the workload only after that succeeds. The files are written before the command
+   * at the first start, at every cold start and at the machine restarts that follow a failure; a
+   * process restarted inside a running machine and a resume from memory do not write them again.
+   * briq takes it as the caller's word: it cannot check that the command removes the files, keeps
+   * the value out of its own environment, children, logs and disk, or runs before a `briq_exec`
+   * or a file read can reach them. Removing a file is not erasing it: briq keeps the value to
+   * write it again, code with root in the briq can reach it, and a memory snapshot can retain it.
+   * The file is mode 0644: reading needs access through its parent directories, removing needs
+   * write and search permission on its directory, which is made as root. A command running as
+   * another user ships `/briq/secrets` owned by that user (0700), keeps the directory and
+   * removes its files. Only `true`; left out, no promise is made. Not for a recipe or a
+   * template copy. The promise covers that command only: a briq that holds a boot-only secret
+   * refuses a new image, and a fork that overrides `cmd`.
+   */
+  readsBootSecrets: z
+    .literal(true)
+    .optional()
+    .describe(
+      'Image runs only. true: the command (the image\'s, with its entrypoint and cmd) reads the values it needs from /briq/secrets/<VARIABLE>, removes every file there at every start, and starts the work only after that succeeds. Required to give an image a boot-only secret ({ secret, value, scope: "boot" }). Not checked and not enforced; removing a file is not erasing it. Removing needs write and search permission on /briq/secrets, which is root\'s by default: a command running as another user needs that permission there (we recommend ownership by that user, mode 0700)',
+    ),
   /**
    * Files written into the briq before its process starts, path → content: an app's sources,
    * a config file. What a command that reads them needs from its first second, which a file
@@ -436,6 +635,7 @@ export type BriqSpecInput = z.input<typeof BriqSpec>;
  * (`GET /v1/recipes/{name}`); this shape is what the API and MCP describe.
  */
 export const RecipeFields = z.object({
+  egress: EgressPolicy.optional(),
   image: ImageRef.optional().describe(
     "Another tag (postgres:17) or a compatible image (pgvector/pgvector:pg16). Default: the recipe's",
   ),
@@ -448,6 +648,7 @@ export const RecipeFields = z.object({
   size: Size.optional(),
   volume: z
     .object({ gb: z.number().int().min(1).max(500) })
+    .strict('a recipe takes volume: { gb } only; mount, from and publish are for an image run')
     .optional()
     .describe('The volume: { gb }'),
   files: z
@@ -527,6 +728,49 @@ export type Endpoint = z.infer<typeof Endpoint>;
 /** Days a briq stays in `error` before it is destroyed on its own, kept for its logs and its error. */
 export const ERRORED_KEEP_DAYS = 7;
 
+/**
+ * When the steps of a briq's create happened, as the control plane saw them. Each is set once,
+ * in order (`createdAt`, `placedAt`, `readyAt`), and is null until its step is done. They
+ * describe the create only: a stop, a start or a wake never moves them. Null for a briq created
+ * before they were recorded.
+ */
+export const BriqTimings = z.object({
+  placedAt: z
+    .string()
+    .datetime()
+    .nullable()
+    .default(null)
+    .describe(
+      'When the provider accepted the create and the briq got its machine. The machine may still be pulling its image or booting. Null until then',
+    ),
+  readyAt: z
+    .string()
+    .datetime()
+    .nullable()
+    .default(null)
+    .describe(
+      'When the create finished. The machine is running, its healthcheck (if any) has passed and its endpoints are published. The briq is running for the first time. Null until then, and if the create fails',
+    ),
+});
+export type BriqTimings = z.infer<typeof BriqTimings>;
+
+/**
+ * Where a briq runs, below the region. `host` is an opaque id of the machine host: equal for two
+ * briqs of the same team on the same host, different for another team's, and meaningless outside
+ * the response that carries it. It is not the host's name or address and cannot be turned back
+ * into one.
+ */
+export const BriqPlacement = z.object({
+  host: z
+    .string()
+    .nullable()
+    .default(null)
+    .describe(
+      "An opaque id of the host its machine was placed on (hst_…): two briqs of the same team on the same host have the same value. It is derived per team, so another team's briq on that host has a different one, and it is neither the host's name nor reversible to it. The host of its placement as last known. Null means unknown: before it is placed, a provider that names no host, or a briq placed before it was recorded. Compare ids read together: they all change once if the key they derive from is replaced",
+    ),
+});
+export type BriqPlacement = z.infer<typeof BriqPlacement>;
+
 export const Briq = z.object({
   id: z.string(),
   labels: BriqLabels.default({}).describe(
@@ -553,13 +797,31 @@ export const Briq = z.object({
   env: EnvRecord.default({}).describe(
     'As declared: plain values, and { secret: NAME } for secrets, whose values never appear',
   ),
-  createdAt: z.string().datetime(),
+  createdAt: z.string().datetime().describe('When the create was accepted'),
+  timings: BriqTimings.default({ placedAt: null, readyAt: null }).describe(
+    'When the steps of its create happened, after createdAt. Each is set once, in order, and a later stop or start never moves it. A null field: that step has not happened, or the briq predates them',
+  ),
+  imageDigest: z
+    .string()
+    .nullable()
+    .default(null)
+    .describe(
+      'The digest of the image its host ran when the create finished (sha256:…), whatever tag image names. Null when the provider did not report one. Null before the create finishes',
+    ),
   startedAt: z
     .string()
     .datetime()
     .nullable()
     .describe('When its current run started (its last run, while it is not running)'),
   onExit: z.enum(['retain', 'destroy']).optional(),
+  restart: z.enum(['on-failure', 'never']).optional(),
+  ttl: Ttl.optional(),
+  readsBootSecrets: z
+    .literal(true)
+    .optional()
+    .describe(
+      'Set when the image run promised that its command reads and removes its boot-only secret files (spec.readsBootSecrets). Not checked by briq',
+    ),
   sleep: Sleep,
   sleepsAt: z
     .string()
@@ -572,13 +834,18 @@ export const Briq = z.object({
   lastUsedAt: z.string().datetime().nullable(),
   costCentsSoFar: z.number().describe('Euro cents billed so far, fractions of a cent included'),
   error: z.string().nullable(),
-  /** When a briq in `error` is destroyed on its own: `ERRORED_KEEP_DAYS` after it got there. */
+  /**
+   * When it is destroyed on its own: at the end of its `ttl`, or `ERRORED_KEEP_DAYS` after it got
+   * into `error`, whichever comes first.
+   */
   destroysAt: z
     .string()
     .datetime()
     .nullable()
     .default(null)
-    .describe('When a briq in error is destroyed automatically; null in any other state'),
+    .describe(
+      'When the briq is destroyed automatically: at the end of its ttl, or seven days after it went into error, whichever is first. Null when neither applies',
+    ),
   /** Why it is stopped or sleeping, while it is. See `StopReason`. */
   stoppedReason: StopReason.nullable()
     .default(null)
@@ -590,6 +857,14 @@ export const Briq = z.object({
     .default(null)
     .describe(
       'The last time its process ended on its own: exit code (128 + n for signal n), whether it ran out of memory, and when',
+    ),
+  /** Set while its process keeps ending within minutes of each start. See `lastExit`. */
+  crashLoop: z
+    .object({ since: z.string().datetime() })
+    .nullable()
+    .default(null)
+    .describe(
+      'Set when its process keeps ending within minutes of each start: the provider restarted it three times in a row, or gave up restarting it. since is when that was first seen. It clears once the briq has run ten minutes without ending. briq_logs says why',
     ),
   /** Its boot files (`BriqSpec.files`): written before the process starts, and whenever it starts over. */
   files: z
@@ -606,9 +881,19 @@ export const Briq = z.object({
     .describe(
       "Where it was placed, a region id from GET /v1/me. Null until it is placed. Can differ from the team's preferred region when that one had no capacity",
     ),
+  /** Where it runs below its region: an opaque, per-team id of its host. */
+  placement: BriqPlacement.default({ host: null }).describe(
+    'Where it runs below its region. host: equal ids of your briqs mean the same host; null means unknown',
+  ),
   /** Its volume, when it has one: kept until the briq is destroyed, grown by a resize. */
   volume: z
-    .object({ mount: z.string(), gb: z.number().int() })
+    .object({
+      mount: z.string(),
+      gb: z.number().int(),
+      from: VolumeAttachment.optional().describe(
+        'The named volume this briq started from: its id, whether it was restored, its generation, why not, and what its publish came to',
+      ),
+    })
     .nullable()
     .default(null)
     .describe('Its volume: where it is mounted and its size in GB; null without one'),

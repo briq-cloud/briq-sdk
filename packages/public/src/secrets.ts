@@ -27,13 +27,30 @@ export const TeamSecretIn = z
   .strict();
 export type TeamSecretIn = z.infer<typeof TeamSecretIn>;
 
-export const TeamSecretUpdate = z
+/**
+ * What can change on a secret without touching its value: where it may be sent and where it is
+ * put in. Each list is the whole new list, not a change to the old one.
+ */
+export const TeamSecretEdit = z
   .object({
-    value: z.string().min(1).max(MAX_ENV_VALUE).optional().describe('A new value: a rotation'),
-    hosts: z.array(SecretHost).min(1).max(20).optional(),
-    locations: z.array(SecretLocation).min(1).optional(),
+    hosts: z
+      .array(SecretHost)
+      .min(1)
+      .max(20)
+      .optional()
+      .describe('The whole new list of hosts it may be sent to'),
+    locations: z
+      .array(SecretLocation)
+      .min(1)
+      .optional()
+      .describe('The whole new list of places it is put in: "header", "body"'),
   })
   .strict();
+export type TeamSecretEdit = z.infer<typeof TeamSecretEdit>;
+
+export const TeamSecretUpdate = TeamSecretEdit.extend({
+  value: z.string().min(1).max(MAX_ENV_VALUE).optional().describe('A new value: a rotation'),
+}).strict();
 export type TeamSecretUpdate = z.infer<typeof TeamSecretUpdate>;
 
 /** A team secret as the API shows it: never its value, never its placeholder. */

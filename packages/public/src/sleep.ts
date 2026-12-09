@@ -5,8 +5,8 @@ import { z } from 'zod';
  *
  * A sleeping briq is stopped, keeps its disk and is not billed for compute; the next use wakes it
  * (an agent call, or a request to a URL of its stack). This is the one setting that decides when
- * a briq stops on its own. There is no deadline that stops a briq while it is in use: the spend
- * cap and the team's credits bound what a briq in use can cost.
+ * a briq stops on its own. Nothing here stops a briq while it is in use: the spend cap and the
+ * team's credits bound what a briq in use can cost, and a `ttl` ends its life at a set time.
  *
  * Written as a string, one number and one unit: `"30m"`, `"3h"`, `"7d"`, or `"never"` (always on,
  * on plans that allow it). A number is refused with the fix in the message, never read as minutes.

@@ -17,6 +17,8 @@ export interface PlanLimits {
    * follows the team's plan: after an upgrade the same key runs more.
    */
   defaultKeyConcurrentBriqs: number;
+  /** Daily spend ceiling in euro cents for dashboard calls and for a credential's new policy. */
+  maxDailySpendCapCents: number;
   /** Requests to create a sandbox, service or fork that one key may make in a minute. */
   createsPerMinute: number;
   /** API requests that one key may make in a minute, command executions included. */
@@ -65,9 +67,10 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
     label: 'Hobby',
     maxConcurrentBriqs: 5,
     createsPerMinute: 30,
-    requestsPerMinute: 300,
+    requestsPerMinute: 900,
     maxExecStreams: 16,
     defaultKeyConcurrentBriqs: 5,
+    maxDailySpendCapCents: 10_000,
     maxMemoryGb: 16,
     maxMembers: 1,
     sizes: ['pico', 'micro', 'nano', 'small', 'medium'],
@@ -82,9 +85,10 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
     label: 'Pro',
     maxConcurrentBriqs: 50,
     createsPerMinute: 50,
-    requestsPerMinute: 1500,
+    requestsPerMinute: 4500,
     maxExecStreams: 50,
     defaultKeyConcurrentBriqs: 50,
+    maxDailySpendCapCents: 100_000,
     maxMemoryGb: 80,
     maxMembers: 5,
     sizes: Size.options,
@@ -99,14 +103,15 @@ export const PLAN_LIMITS: Record<Plan, PlanLimits> = {
     label: 'Team',
     maxConcurrentBriqs: 200,
     createsPerMinute: 200,
-    requestsPerMinute: 5000,
+    requestsPerMinute: 15000,
     maxExecStreams: 200,
     defaultKeyConcurrentBriqs: 200,
+    maxDailySpendCapCents: 100_000,
     maxMemoryGb: 256,
     maxMembers: 20,
     sizes: Size.options,
     cardSizes: [],
-    maxDiskGb: 1000,
+    maxDiskGb: 5000,
     includedDiskGb: 500,
     alwaysOn: true,
     kvm: true,

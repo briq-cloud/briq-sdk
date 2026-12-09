@@ -131,6 +131,37 @@ it.each(['lost', 'malformed', 'refused', 'bad-exit', 'bad-timeout'])(
     expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/exec'))).toBe(false);
   },
 );
+it.each([401, 403])(
+  'runs the command through the API once when the regional gateway refuses it before dispatch (%s)',
+  async (status) => {
+    const f = fixture();
+    const centralRuns = () =>
+      f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec')).length;
+    f.regional.mockResolvedValue(Response.json({ error: { code: 'refused' } }, { status }));
+    await expect(f.client.run('bq_owned', command())).resolves.toEqual({
+      exitCode: 0,
+      timedOut: false,
+    });
+    expect(f.regional).toHaveBeenCalledTimes(1);
+    expect(centralRuns()).toBe(1);
+    // The refused grant, with the capacity it still held, is never sent again.
+    await f.client.run('bq_owned', command());
+    expect(f.regional).toHaveBeenCalledTimes(1);
+    expect(centralRuns()).toBe(2);
+  },
+);
+it.each([400, 429, 503])(
+  'never runs through the API a command the regional gateway answered with another status (%s)',
+  async (status) => {
+    const f = fixture();
+    f.regional.mockResolvedValue(Response.json({ error: { code: 'refused' } }, { status }));
+    await expect(f.client.run('bq_owned', command())).rejects.toMatchObject({
+      code: 'outcome_unknown',
+    });
+    expect(f.regional).toHaveBeenCalledTimes(1);
+    expect(f.control.mock.calls.some(([url]) => String(url).endsWith('/exec'))).toBe(false);
+  },
+);
 it('falls back only during supported discovery failures before dispatch', async () => {
   const f = fixture();
   const original = f.control.getMockImplementation()!;
@@ -142,6 +173,24 @@ it('falls back only during supported discovery failures before dispatch', async 
   await f.client.run('bq_owned', command());
   expect(f.regional).not.toHaveBeenCalled();
   expect(f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(1);
+});
+it('runs the command through the API when the regional origin cannot be connected to, and only then', async () => {
+  const f = fixture();
+  const centralRuns = () =>
+    f.control.mock.calls.filter(([url]) => String(url).endsWith('/exec')).length;
+  f.regional.mockRejectedValueOnce(
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }),
+  );
+  await expect(f.client.run('bq_owned', command())).resolves.toBeDefined();
+  expect(f.regional).toHaveBeenCalledTimes(1);
+  expect(centralRuns()).toBe(1);
+  // A failure after the connection was made is never repeated through the API.
+  const g = fixture();
+  g.regional.mockRejectedValueOnce(
+    Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }),
+  );
+  await expect(g.client.run('bq_owned', command())).rejects.toBeDefined();
+  expect(g.control.mock.calls.filter(([url]) => String(url).endsWith('/exec'))).toHaveLength(0);
 });
 it('sends the negotiated request once over a real loopback HTTP execution transport', async () => {
   const received: Array<{

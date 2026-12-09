@@ -6,16 +6,33 @@ import type {
   ForkCopy,
   KeyPolicy,
   RecipeFields,
+  SandboxStatus,
   Size,
   SupportTopic,
   TeamSecretIn,
   TeamSecretOut,
   TeamSecretUpdate,
+  TeamVolume,
+  TeamVolumeUpdate,
 } from '@briq/public';
 import { BriqApiError } from './errors.js';
-import { type ExecutionOptions, ExecutionRouter, unknownOutcome } from './execution.js';
+import {
+  type ExecutionOptions,
+  ExecutionRouter,
+  RegionalNotReached,
+  unknownOutcome,
+} from './execution.js';
 
-export type { BriqRecord, BriqSpecInput, ForkCopy, KeyPolicy, RecipeFields };
+export type {
+  BriqRecord,
+  BriqSpecInput,
+  ForkCopy,
+  KeyPolicy,
+  RecipeFields,
+  SandboxStatus,
+  TeamVolume,
+  TeamVolumeUpdate,
+};
 export { BriqApiError };
 export type { ExecutionOptions };
 
@@ -153,7 +170,11 @@ export interface LogLine {
 }
 export interface Quota {
   /** Absent on older APIs. Require each feature before using labels or literal secret inputs. */
-  features?: { briqLabels?: boolean; literalEnvSecrets?: boolean };
+  features?: {
+    briqLabels?: boolean;
+    literalEnvSecrets?: boolean;
+    sandboxScopedCredentials?: boolean;
+  };
   /** Sizes this credential may run here; absent from an older API. */
   availableSizes?: Size[];
   plan: string;
@@ -244,6 +265,14 @@ export type RunInput =
  * tool arguments; unencoded, `../keys` as a briq id asked for another route altogether.
  */
 const seg = (value: string) => encodeURIComponent(value);
+/** `Retry-After` as seconds (a number, or a date), when the API sent one. */
+function retryAfterSeconds(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = /^\d+$/.test(header.trim())
+    ? Number(header)
+    : (Date.parse(header) - Date.now()) / 1000;
+  return Number.isFinite(seconds) ? Math.max(0, Math.ceil(seconds)) : undefined;
+}
 
 /** What a call that creates briqs takes beside its input. */
 export interface CreateOptions {
@@ -334,6 +363,7 @@ export class Briq {
       e.details,
       res.headers.get('x-request-id') ?? e.requestId ?? undefined,
       res.headers.get('idempotent-replayed') === 'true',
+      retryAfterSeconds(res.headers.get('retry-after')),
     );
   }
 
@@ -379,13 +409,14 @@ export class Briq {
     method: string,
     path: string,
     body?: unknown,
-    query?: Record<string, string | number | undefined>,
+    query?: Record<string, string | number | string[] | undefined>,
     idempotencyKey?: string,
     accessDiscovery = false,
   ): Promise<T> {
     const qs = query
       ? `?${Object.entries(query)
           .filter(([, v]) => v !== undefined)
+          .flatMap(([k, v]) => [v].flat().map((one) => [k, one] as const))
           .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
           .join('&')}`
       : '';
@@ -453,14 +484,52 @@ export class Briq {
     const { access: _grant, ...rest } = result;
     return rest as RunResult;
   }
-  list(opts: { stack?: string; all?: boolean } = {}) {
-    return this.call<{ briqs: BriqRecord[]; costLine: string }>('GET', '/v1/briqs', undefined, {
-      stack: opts.stack,
-      all: opts.all ? 'true' : undefined,
-    });
+  /**
+   * The team's briqs, newest first. `labels` (all must match), `name` and `state` (any of)
+   * filter. Without `limit` and `cursor` the answer is the whole list; with them it is a page,
+   * and `nextCursor` is set while more remain: pass it back as `cursor`. A briq shown as
+   * `sleeping` is stopped: filter it with `state: 'stopped'`. On a page, `costLine` covers
+   * that page only. A label key that holds `=` cannot be filtered on and is refused.
+   */
+  async list(
+    opts: {
+      stack?: string;
+      all?: boolean;
+      name?: string;
+      state?: string | string[];
+      labels?: Record<string, string>;
+      limit?: number;
+      cursor?: string;
+    } = {},
+  ) {
+    const bad = Object.keys(opts.labels ?? {}).find((key) => key.includes('='));
+    if (bad !== undefined)
+      throw new Error(
+        `cannot filter on the label "${bad}": a label key holding "=" is not sent as key=value`,
+      );
+    return this.call<{ briqs: BriqRecord[]; costLine: string; nextCursor?: string }>(
+      'GET',
+      '/v1/briqs',
+      undefined,
+      {
+        stack: opts.stack,
+        all: opts.all ? 'true' : undefined,
+        name: opts.name,
+        state: opts.state,
+        label: opts.labels && Object.entries(opts.labels).map(([k, v]) => `${k}=${v}`),
+        limit: opts.limit,
+        cursor: opts.cursor,
+      },
+    );
   }
   status(id: string) {
     return this.call<{ briq: BriqRecord; costLine: string }>('GET', `/v1/briqs/${seg(id)}`);
+  }
+  sandboxStatus(id: string) {
+    return this.call<{ sandbox: SandboxStatus; costLine: string }>(
+      'GET',
+      `/v1/briqs/${seg(id)}/status`,
+    );
   }
   /** An authenticated terminal handshake for a Node WebSocket client. Never put its headers in a URL. */
   shellHandshake(id: string, opts: { cols?: number; rows?: number; term?: string } = {}) {
@@ -492,9 +561,17 @@ export class Briq {
       this.executionAccess(id, maxCommands),
     );
     if (!access) return this.call<ExecResult>('POST', path, body);
-    const res = await this.execution.send(access, path, body);
-    // A status alone is not proof of no dispatch. No versioned pre-dispatch refusal
-    // contract is advertised yet, so every non-success regional response is uncertain.
+    let res: Response;
+    try {
+      res = await this.execution.send(access, path, body);
+    } catch (error) {
+      // The regional origin could not be connected to, or refused the grant (401, 403) before
+      // dispatch: nothing ran, the API runs it.
+      if (error instanceof RegionalNotReached) return this.call<ExecResult>('POST', path, body);
+      throw error;
+    }
+    // Only a 401 or 403 proves no dispatch (`send` turns them into `RegionalNotReached`); every
+    // other non-success regional response is uncertain.
     if (!res.ok) {
       res.body?.cancel().catch(() => {});
       throw unknownOutcome(res.headers.get('x-request-id') ?? undefined);
@@ -687,12 +764,17 @@ export class Briq {
   start(id: string) {
     return this.call<{ briq: BriqRecord }>('POST', `/v1/briqs/${seg(id)}/start`);
   }
-  /** Removes the briq and disk. wait: false returns after enqueue; an already pending move is refused. */
-  destroy(id: string, opts: { wait?: boolean } = {}) {
-    return this.call<{ briq: BriqRecord }>(
-      'DELETE',
-      `/v1/briqs/${seg(id)}${opts.wait === undefined ? '' : `?wait=${opts.wait}`}`,
-    );
+  /**
+   * Removes the briq and disk. wait: false returns after enqueue; an already pending move is refused.
+   * publish: false destroys without publishing its volume (`volume.publish`), for a run that failed;
+   * it cannot turn publishing on.
+   */
+  destroy(id: string, opts: { wait?: boolean; publish?: false } = {}) {
+    const query = new URLSearchParams();
+    if (opts.wait !== undefined) query.set('wait', String(opts.wait));
+    if (opts.publish === false) query.set('publish', 'false');
+    const qs = query.toString();
+    return this.call<{ briq: BriqRecord }>('DELETE', `/v1/briqs/${seg(id)}${qs ? `?${qs}` : ''}`);
   }
   /**
    * Change when a briq (or, with `stack: true`, every briq of its stack) goes to sleep: a string
@@ -799,11 +881,31 @@ export class Briq {
   createSecret(input: TeamSecretIn) {
     return this.call<TeamSecretOut>('POST', '/v1/secrets', input);
   }
+  /**
+   * Change where a team secret may go: `hosts` and `locations` are the whole new lists, and running
+   * briqs follow within about 15 seconds. A key or an agent may only narrow them; adding a host or
+   * `body`, and a new `value` (a rotation), need a signed-in session.
+   */
   updateSecret(id: string, patch: TeamSecretUpdate) {
     return this.call<TeamSecretOut>('PATCH', `/v1/secrets/${seg(id)}`, patch);
   }
   deleteSecret(id: string) {
     return this.call<{ ok: boolean }>('DELETE', `/v1/secrets/${seg(id)}`);
+  }
+  /**
+   * The team's named volumes, which a briq starts from with `volume.from` and refreshes with
+   * `volume.publish`. A volume is made by a publish, so there is no create.
+   */
+  get volumes() {
+    return {
+      list: () => this.call<{ volumes: TeamVolume[] }>('GET', '/v1/volumes'),
+      get: (id: string) => this.call<TeamVolume>('GET', `/v1/volumes/${seg(id)}`),
+      /** Days a volume may go unused before it is deleted (1 to 30). */
+      update: (id: string, patch: TeamVolumeUpdate) =>
+        this.call<TeamVolume>('PATCH', `/v1/volumes/${seg(id)}`, patch),
+      /** The volume is `deleting` at once and gone once every copy is removed. */
+      delete: (id: string) => this.call<TeamVolume>('DELETE', `/v1/volumes/${seg(id)}`),
+    };
   }
   /** A bug, an idea or a question, emailed to the people who build briq. */
   feedback(input: { topic: SupportTopic; message: string }) {
@@ -819,6 +921,7 @@ export class Briq {
         id: string;
         name: string;
         prefix: string;
+        sandboxId: string | null;
         policy: KeyPolicy;
         createdAt: string;
         revokedAt: string | null;
