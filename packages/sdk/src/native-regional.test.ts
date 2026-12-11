@@ -1,15 +1,17 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Command } from './native-command.js';
 import { runArgv } from './native-exec.js';
 import { IN_DIR } from './native-rest-exec.js';
 import { nativeSandbox } from './native-sandbox.js';
 vi.mock('./native-exec.js', () => ({ runArgv: vi.fn() }));
+beforeEach(() => vi.stubEnv('BRIQ_SDK_ACCESS', 'inline'));
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 const result = {
   stdout: 'ok',

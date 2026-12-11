@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Briq } from './index.js';
 
 const result = {
@@ -24,7 +24,11 @@ const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { 'x-request-id': 'request-one' } });
 const error = (status: number, code: string) => json({ error: { code, message: code } }, status);
 
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => vi.stubEnv('BRIQ_SDK_ACCESS', 'inline'));
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe('synchronous execution routing', () => {
   it('uses the API route with a custom control fetch and no execution fetch, without discovery', async () => {

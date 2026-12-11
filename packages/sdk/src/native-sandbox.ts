@@ -176,6 +176,7 @@ export function nativeSandbox(options: NativeOptions) {
   const execution = new ExecutionRouter(options.execution, options.fetch !== undefined);
   const managedIds = new Set<string>();
   async function destroyKnown(id: string) {
+    execution.forget(id);
     let current: BriqRecord;
     try {
       current = (await safe(() => client.destroy(id))).briq;
@@ -428,6 +429,9 @@ export function nativeSandbox(options: NativeOptions) {
           current = (await safe(() => bootClient.status(row.id))).briq;
         }
         checkBoot();
+        execution.fetchInBackground(row.id, (maxCommands) =>
+          client.executionAccess(row.id, maxCommands),
+        );
         if (eager) {
           const prepared = await run(row.id, {
             cmd: [

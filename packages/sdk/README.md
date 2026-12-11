@@ -120,9 +120,26 @@ const briq = new Briq(apiKey, {
 });
 ```
 
-`run` also asks for this access in the create request, so the first `exec` on a new briq makes
-no separate access call. Pass `{ access: false }` as the second argument of `run` to skip it.
-A server that does not return access leaves the first `exec` to ask as before.
+`run` asks for no access. Once a briq is running, the client fetches its access in the background:
+at most 8 calls at a time in the process, the rest queued in order. A command sent before the
+access has arrived goes through the API and never waits for it. The following commands go to the
+regional origin. A failed fetch leaves the briq on the API route (remembered for 5 s), and
+`destroy` drops a queued or stored access. Pass `{ access: false }` as the second argument of
+`run` to skip the fetch it starts.
+
+A short burst of commands may end before the access arrives, and then it goes unused. The same holds
+for a briq that receives one command a minute or less often: access lives at most about a minute, so
+each command goes through the API and each fetch is unused. The first commands of a new briq go
+through the API, which for a client far from the API's region is slower than the regional origin,
+and a command may wait on the API's side while the access for the same briq is being installed.
+
+A Node process stays alive until the queued fetches have finished, at most 8 at a time. A script
+that creates many briqs and returns lingers for as long as their fetches take.
+
+Set `execution: { access: 'inline' }`, or the environment variable `BRIQ_SDK_ACCESS=inline`, to
+ask for the access in the create request instead. The create then takes longer, and the first
+command goes to the regional origin. The option wins over the variable. Inline access is
+deprecated and will be removed in a later release.
 
 With the standard transport, the client reserves up to four command admissions and reuses them
 in memory until exhausted or expired. Set `execution.maxCommands` to 1 to disable reuse, or to
@@ -132,8 +149,8 @@ only when its credential and team context remain fixed for the lifetime of that 
 
 Asking for access is safe to repeat, since no command has been sent: after a transport error, a
 429, 502, 503 or 504 the client asks again (3 attempts in all, waiting 250 ms then 1 s, or the
-`Retry-After` when it is at most 5 s). It never runs a command through the API because the
-answer is slow. It does so when regional access is not available: the briq has no regional route
+`Retry-After` when it is at most 5 s). A command goes through the API when regional access has
+not arrived or is not available: the briq has no regional route
 (`no_regional_route`, remembered for 10 minutes), the request is refused, or the retries fail
 (remembered for 5 s). A command whose connection to the regional origin was refused or not
 resolved runs through the API; once its request may have left, it is never sent again and fails

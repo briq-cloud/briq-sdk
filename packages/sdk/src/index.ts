@@ -277,7 +277,8 @@ function retryAfterSeconds(header: string | null): number | undefined {
 /** What a call that creates briqs takes beside its input. */
 export interface CreateOptions {
   /**
-   * `false`: do not ask for the first command's access, even with regional routing on. For a
+   * `false`: do not ask for the first command's access, even with regional routing on: the create
+   * neither carries it nor starts fetching it in the background (the first command does). For a
    * caller whose results reach a model, which must never hold it.
    */
   access?: false;
@@ -481,6 +482,13 @@ export class Briq {
         result.access,
         result.briqs.map((b) => b.id),
       );
+    // Without inline access, a briq that already runs gets its access in the background.
+    if (!access && opts?.access !== false)
+      for (const b of result.briqs)
+        if (b.state === 'running')
+          this.execution.fetchInBackground(b.id, (maxCommands) =>
+            this.executionAccess(b.id, maxCommands),
+          );
     const { access: _grant, ...rest } = result;
     return rest as RunResult;
   }
@@ -770,6 +778,7 @@ export class Briq {
    * it cannot turn publishing on.
    */
   destroy(id: string, opts: { wait?: boolean; publish?: false } = {}) {
+    this.execution.forget(id);
     const query = new URLSearchParams();
     if (opts.wait !== undefined) query.set('wait', String(opts.wait));
     if (opts.publish === false) query.set('publish', 'false');

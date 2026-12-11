@@ -8,6 +8,42 @@ export interface ExecutionOptions {
    * or 1 with a custom control fetch. Opting in with a custom fetch requires its credential
    * and team context to remain fixed for this client. */
   maxCommands?: number;
+  /**
+   * When a briq's execution access is fetched. `background` (default): a create asks for none, and
+   * the client fetches it in the background once the briq runs. A command sent before it has
+   * arrived goes through the API, never waits for it, and later ones go to the regional origin.
+   * `inline` (deprecated, removed in a later release): the create also answers with the access for
+   * the first command, which adds its time to the create. Default from the `BRIQ_SDK_ACCESS`
+   * environment variable, else `background`.
+   */
+  access?: AccessMode;
+}
+
+export type AccessMode = 'background' | 'inline';
+const ACCESS_MODES: readonly string[] = ['background', 'inline'];
+function modeFromEnv(): AccessMode {
+  const value = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+    ?.env?.BRIQ_SDK_ACCESS;
+  return value === 'inline' ? 'inline' : 'background';
+}
+
+/** Background `/access` calls in flight at once, across every router of the process. */
+const MAX_BACKGROUND = 8;
+const gate = { active: 0, waiters: [] as Array<() => void> };
+async function acquire() {
+  if (gate.active < MAX_BACKGROUND) {
+    gate.active++;
+    return;
+  }
+  await new Promise<void>((resolve) => gate.waiters.push(resolve));
+}
+function release() {
+  const next = gate.waiters.shift();
+  if (next) next();
+  else gate.active--;
+}
+interface Fetch {
+  cancelled: boolean;
 }
 
 /**
@@ -85,6 +121,8 @@ export function unknownOutcome(requestId?: string) {
 export class ExecutionRouter {
   private readonly transport: typeof fetch | undefined;
   private readonly maxCommands: number;
+  private readonly mode: AccessMode;
+  private readonly fetching = new Map<string, Fetch>();
   private legacyDiscovery = false;
   private createAccessRefused = false;
   private readonly cooldown = new Map<string, number>();
@@ -94,6 +132,9 @@ export class ExecutionRouter {
   constructor(options: ExecutionOptions | undefined, customControl: boolean) {
     this.transport = options?.fetch ?? (customControl ? undefined : globalThis.fetch);
     this.maxCommands = options?.maxCommands ?? (customControl ? 1 : 4);
+    this.mode = options?.access ?? modeFromEnv();
+    if (!ACCESS_MODES.includes(this.mode))
+      throw new TypeError('execution access must be background or inline');
     if (!Number.isSafeInteger(this.maxCommands) || this.maxCommands < 1 || this.maxCommands > 16)
       throw new TypeError('execution maxCommands must be an integer from 1 to 16');
   }
@@ -121,6 +162,11 @@ export class ExecutionRouter {
     const cached = this.take(id);
     if (cached) return cached;
     if ((this.cooldown.get(id) ?? 0) > Date.now()) return null;
+    if (this.mode === 'background') {
+      // Never wait for access: this command goes through the API, and a later one finds it.
+      this.fetchInBackground(id, discover);
+      return null;
+    }
     let pending = this.pending.get(id);
     if (!pending) {
       // Past the bound the briq goes through the API: nothing is dropped or refused.
@@ -151,12 +197,56 @@ export class ExecutionRouter {
    * `POST /v1/briqs/{id}/access`. Nothing when commands go through the control API anyway.
    */
   accessRequest(): { version: 1; operations: ['exec']; maxCommands?: number } | undefined {
-    if (!this.transport || this.createAccessRefused) return undefined;
+    if (!this.transport || this.createAccessRefused || this.mode !== 'inline') return undefined;
     return {
       version: 1,
       operations: ['exec'],
       ...(this.legacyDiscovery || this.maxCommands === 1 ? {} : { maxCommands: this.maxCommands }),
     };
+  }
+
+  /**
+   * Starts fetching the access of a running briq in the background: at most `MAX_BACKGROUND` calls
+   * at a time in the process, the rest queued in order. Never rejects. Does nothing in `inline`
+   * mode, or when the briq is already being fetched.
+   */
+  fetchInBackground(id: string, discover: (maxCommands?: number) => Promise<unknown>) {
+    if (!this.transport || this.mode !== 'background' || this.fetching.has(id)) return;
+    if (this.fetching.size >= MAX_TRACKED) return;
+    const entry: Fetch = { cancelled: false };
+    this.fetching.set(id, entry);
+    void this.runInBackground(id, entry, discover);
+  }
+
+  /** The briq is gone or going: drop its access and its queued fetch, and ignore an answer still on its way. */
+  forget(id: string) {
+    const entry = this.fetching.get(id);
+    if (entry) entry.cancelled = true;
+    this.fetching.delete(id);
+    this.cache.delete(id);
+    this.cooldown.delete(id);
+  }
+
+  private async runInBackground(
+    id: string,
+    entry: Fetch,
+    discover: (maxCommands?: number) => Promise<unknown>,
+  ) {
+    await acquire();
+    try {
+      if (entry.cancelled) return;
+      let descriptor: AccessDescriptor | null = null;
+      try {
+        descriptor = await this.discover(id, discover);
+      } catch {
+        // An invalid descriptor is dropped: commands keep going through the API for a moment.
+        this.holdOff(id, FALLBACK_COOLDOWN_MS);
+      }
+      if (descriptor && !entry.cancelled) this.store(id, descriptor);
+    } finally {
+      release();
+      if (this.fetching.get(id) === entry) this.fetching.delete(id);
+    }
   }
 
   /** An API that refused `access` on a create: stop sending it. */
