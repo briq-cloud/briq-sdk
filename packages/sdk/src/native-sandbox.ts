@@ -429,8 +429,8 @@ export function nativeSandbox(options: NativeOptions) {
           current = (await safe(() => bootClient.status(row.id))).briq;
         }
         checkBoot();
-        execution.fetchInBackground(row.id, (maxCommands) =>
-          client.executionAccess(row.id, maxCommands),
+        execution.fetchInBackground(row.id, (maxCommands, signal) =>
+          client.executionAccess(row.id, maxCommands, signal),
         );
         if (eager) {
           const prepared = await run(row.id, {

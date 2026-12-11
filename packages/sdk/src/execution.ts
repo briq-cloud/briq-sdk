@@ -42,8 +42,12 @@ function release() {
   if (next) next();
   else gate.active--;
 }
+/** Asks the API for access; `signal` aborts the call when the briq is destroyed meanwhile. */
+type DiscoverAccess = (maxCommands?: number, signal?: AbortSignal) => Promise<unknown>;
+
 interface Fetch {
   cancelled: boolean;
+  abort: AbortController;
 }
 
 /**
@@ -154,10 +158,7 @@ export class ExecutionRouter {
     return cached.descriptor;
   }
 
-  async access(
-    id: string,
-    discover: (maxCommands?: number) => Promise<unknown>,
-  ): Promise<AccessDescriptor | null> {
+  async access(id: string, discover: DiscoverAccess): Promise<AccessDescriptor | null> {
     if (!this.transport) return null;
     const cached = this.take(id);
     if (cached) return cached;
@@ -210,10 +211,10 @@ export class ExecutionRouter {
    * at a time in the process, the rest queued in order. Never rejects. Does nothing in `inline`
    * mode, or when the briq is already being fetched.
    */
-  fetchInBackground(id: string, discover: (maxCommands?: number) => Promise<unknown>) {
+  fetchInBackground(id: string, discover: DiscoverAccess) {
     if (!this.transport || this.mode !== 'background' || this.fetching.has(id)) return;
     if (this.fetching.size >= MAX_TRACKED) return;
-    const entry: Fetch = { cancelled: false };
+    const entry: Fetch = { cancelled: false, abort: new AbortController() };
     this.fetching.set(id, entry);
     void this.runInBackground(id, entry, discover);
   }
@@ -221,23 +222,22 @@ export class ExecutionRouter {
   /** The briq is gone or going: drop its access and its queued fetch, and ignore an answer still on its way. */
   forget(id: string) {
     const entry = this.fetching.get(id);
-    if (entry) entry.cancelled = true;
+    if (entry) {
+      entry.cancelled = true;
+      entry.abort.abort();
+    }
     this.fetching.delete(id);
     this.cache.delete(id);
     this.cooldown.delete(id);
   }
 
-  private async runInBackground(
-    id: string,
-    entry: Fetch,
-    discover: (maxCommands?: number) => Promise<unknown>,
-  ) {
+  private async runInBackground(id: string, entry: Fetch, discover: DiscoverAccess) {
     await acquire();
     try {
       if (entry.cancelled) return;
       let descriptor: AccessDescriptor | null = null;
       try {
-        descriptor = await this.discover(id, discover);
+        descriptor = await this.discover(id, discover, entry);
       } catch {
         // An invalid descriptor is dropped: commands keep going through the API for a moment.
         this.holdOff(id, FALLBACK_COOLDOWN_MS);
@@ -272,8 +272,11 @@ export class ExecutionRouter {
 
   private async discover(
     id: string,
-    discover: (maxCommands?: number) => Promise<unknown>,
+    discover: DiscoverAccess,
+    entry?: Fetch,
   ): Promise<AccessDescriptor | null> {
+    const stopped = () => entry?.cancelled === true;
+    const signal = entry?.abort.signal;
     let value: unknown;
     const requestedCommands =
       this.legacyDiscovery || this.maxCommands === 1 ? undefined : this.maxCommands;
@@ -282,7 +285,7 @@ export class ExecutionRouter {
     // answers for itself: a key it refuses it refuses there too. Only an invalid descriptor is an error.
     try {
       try {
-        value = await this.retrying(() => discover(requestedCommands));
+        value = await this.retrying(() => discover(requestedCommands, signal), stopped);
       } catch (error) {
         // An older API rejects the additional discovery field before admission. No command
         // has been sent. Authentication, policy, quota and transport failures never negotiate.
@@ -294,9 +297,10 @@ export class ExecutionRouter {
         )
           throw error;
         this.legacyDiscovery = true;
-        value = await this.retrying(() => discover());
+        value = await this.retrying(() => discover(undefined, signal), stopped);
       }
     } catch (error) {
+      if (stopped()) return null;
       const noRoute = error instanceof BriqApiError && error.code === 'no_regional_route';
       this.holdOff(id, noRoute ? NO_ROUTE_COOLDOWN_MS : FALLBACK_COOLDOWN_MS);
       return null;
@@ -305,14 +309,15 @@ export class ExecutionRouter {
   }
 
   /** Runs one discovery call, again after a retryable failure, within the attempt and wait bounds. */
-  private async retrying<T>(call: () => Promise<T>): Promise<T> {
+  private async retrying<T>(call: () => Promise<T>, stopped: () => boolean): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
         return await call();
       } catch (error) {
         const wait = retryDelay(error, attempt);
-        if (wait === undefined) throw error;
+        if (wait === undefined || stopped()) throw error;
         await new Promise((resolve) => setTimeout(resolve, wait));
+        if (stopped()) throw error;
       }
     }
   }

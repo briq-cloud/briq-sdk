@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Fixed
+
+- `destroy` aborts a briq's access fetch in flight, and a fetch it cancelled is no longer tried again after a 429 or 503. Under a burst of short-lived briqs, 0.4.0 sent those retries to briqs already being destroyed.
+
 ## 0.4.0
 
 ### Changed

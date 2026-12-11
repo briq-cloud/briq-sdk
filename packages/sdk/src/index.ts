@@ -413,6 +413,7 @@ export class Briq {
     query?: Record<string, string | number | string[] | undefined>,
     idempotencyKey?: string,
     accessDiscovery = false,
+    abort?: AbortSignal,
   ): Promise<T> {
     const qs = query
       ? `?${Object.entries(query)
@@ -434,7 +435,9 @@ export class Briq {
         ? {
             redirect: 'error' as const,
             cache: 'no-store' as const,
-            signal: AbortSignal.timeout(10_000),
+            signal: abort
+              ? AbortSignal.any([abort, AbortSignal.timeout(10_000)])
+              : AbortSignal.timeout(10_000),
           }
         : {}),
     });
@@ -486,8 +489,8 @@ export class Briq {
     if (!access && opts?.access !== false)
       for (const b of result.briqs)
         if (b.state === 'running')
-          this.execution.fetchInBackground(b.id, (maxCommands) =>
-            this.executionAccess(b.id, maxCommands),
+          this.execution.fetchInBackground(b.id, (maxCommands, signal) =>
+            this.executionAccess(b.id, maxCommands, signal),
           );
     const { access: _grant, ...rest } = result;
     return rest as RunResult;
@@ -548,7 +551,7 @@ export class Briq {
     return { url: url.toString(), headers: { authorization: `Bearer ${this.apiKey}` } };
   }
   /** Discover bounded synchronous HTTP execution access. Contains an execution-only credential. */
-  executionAccess(id: string, maxCommands?: number): Promise<unknown> {
+  executionAccess(id: string, maxCommands?: number, signal?: AbortSignal): Promise<unknown> {
     return this.call(
       'POST',
       `/v1/briqs/${seg(id)}/access`,
@@ -556,6 +559,7 @@ export class Briq {
       undefined,
       undefined,
       true,
+      signal,
     );
   }
   async exec(
