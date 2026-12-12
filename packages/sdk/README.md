@@ -120,12 +120,15 @@ const briq = new Briq(apiKey, {
 });
 ```
 
-`run` asks for no access. Once a briq is running, the client fetches its access in the background:
-at most 8 calls at a time in the process, the rest queued in order. A command sent before the
-access has arrived goes through the API and never waits for it. The following commands go to the
-regional origin. A failed fetch leaves the briq on the API route (remembered for 5 s), and
-`destroy` drops a queued or stored access. Pass `{ access: false }` as the second argument of
-`run` to skip the fetch it starts.
+`run` asks for no access, and a briq that runs one command never asks for any. The client fetches
+a briq's access in the background when its second command is sent: at most 8 calls at a time in
+the process, the rest queued in order. The first two commands go through the API and never wait for
+the access. The following commands go to the regional origin. A failed fetch leaves the briq on
+the API route (remembered for 5 s), and `destroy` drops a queued or stored access.
+
+`execution: { access: 'background' }` (or `BRIQ_SDK_ACCESS=background`) fetches as soon as the briq
+runs instead; pass `{ access: false }` as the second argument of `run` to skip that fetch. The
+default is `'lazy'`.
 
 A short burst of commands may end before the access arrives, and then it goes unused. The same holds
 for a briq that receives one command a minute or less often: access lives at most about a minute, so
@@ -133,8 +136,9 @@ each command goes through the API and each fetch is unused. The first commands o
 through the API, which for a client far from the API's region is slower than the regional origin,
 and a command may wait on the API's side while the access for the same briq is being installed.
 
-A Node process stays alive until the queued fetches have finished, at most 8 at a time. A script
-that creates many briqs and returns lingers for as long as their fetches take.
+A Node process stays alive until the queued fetches have finished, at most 8 at a time. Creating
+briqs starts none by default; a script that sends second commands to many briqs and returns
+lingers for as long as their fetches take.
 
 Set `execution: { access: 'inline' }`, or the environment variable `BRIQ_SDK_ACCESS=inline`, to
 ask for the access in the create request instead. The create then takes longer, and the first

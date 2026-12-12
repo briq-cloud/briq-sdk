@@ -46,7 +46,10 @@ it('falls back exactly once to central exec when scoped credentials cannot obtai
       : new Response(JSON.stringify(result));
   });
   const regional = vi.fn<typeof fetch>();
-  const client = new Briq('scoped-bearer', { fetch: control, execution: { fetch: regional } });
+  const client = new Briq('scoped-bearer', {
+    fetch: control,
+    execution: { fetch: regional, access: 'background' },
+  });
   expect(await client.exec('bq_one', ['true'])).toEqual(result);
   expect(calls).toEqual(['/v1/briqs/bq_one/access', '/v1/briqs/bq_one/exec']);
   expect(regional).not.toHaveBeenCalled();

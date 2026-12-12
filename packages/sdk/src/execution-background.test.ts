@@ -91,14 +91,19 @@ function api(state = 'running') {
 }
 const input = { spec: { name: 'one', image: 'img' } } as never;
 const client = (f: ReturnType<typeof api>, execution = {}) =>
+  new Briq('k', {
+    fetch: f.control,
+    execution: { fetch: f.regional, access: 'background', ...execution },
+  });
+const lazyClient = (f: ReturnType<typeof api>, execution = {}) =>
   new Briq('k', { fetch: f.control, execution: { fetch: f.regional, ...execution } });
 
 describe('create without inline access', () => {
-  it.each([{}, { access: 'background' as const }])(
+  it.each([{}, { access: 'lazy' as const }, { access: 'background' as const }])(
     'sends no access on create by default (%o)',
     async (execution) => {
       const f = api();
-      await client(f, execution).run(input);
+      await lazyClient(f, execution).run(input);
       expect(f.bodies[0]!.access).toBeUndefined();
     },
   );
@@ -108,7 +113,7 @@ describe('create without inline access', () => {
     await client(f, { access: 'inline' }).run(input);
     expect(f.bodies[0]!.access).toBeDefined();
     vi.stubEnv('BRIQ_SDK_ACCESS', 'inline');
-    await client(f).run(input);
+    await lazyClient(f).run(input);
     expect(f.bodies[1]!.access).toBeDefined();
     await tick();
     expect(f.count('/access')).toBe(0);
@@ -120,8 +125,29 @@ describe('create without inline access', () => {
     await client(f, { access: 'background' }).run(input);
     expect(f.bodies[0]!.access).toBeUndefined();
     vi.stubEnv('BRIQ_SDK_ACCESS', 'nonsense');
-    await client(f).run(input);
-    expect(f.bodies[1]!.access).toBeUndefined();
+    const g = api();
+    const unknown = lazyClient(g);
+    await unknown.run(input);
+    expect(g.bodies[0]!.access).toBeUndefined();
+    await unknown.exec('bq_one', ['true']);
+    await tick();
+    expect(g.count('/access')).toBe(0);
+    await unknown.exec('bq_one', ['true']);
+    expect(g.count('/access')).toBe(1);
+  });
+
+  it('reads lazy and background from BRIQ_SDK_ACCESS, lazy by default', async () => {
+    const asked = async () => {
+      const f = api();
+      await lazyClient(f).run(input);
+      await tick();
+      return f.count('/access');
+    };
+    expect(await asked()).toBe(0);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'background');
+    expect(await asked()).toBe(1);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'lazy');
+    expect(await asked()).toBe(0);
   });
 
   it('rejects an unknown mode given as an option', () => {
@@ -244,6 +270,185 @@ describe('background access', () => {
     await briq.destroy('bq_one');
     await briq.exec('bq_one', ['true']);
     expect(f.regional).not.toHaveBeenCalled();
+  });
+});
+
+describe('lazy access (the default)', () => {
+  it('asks for no access for a briq that runs one command', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    await briq.exec('bq_one', ['true']);
+    await tick();
+    await briq.destroy('bq_one');
+    await tick();
+    expect(f.count('/access')).toBe(0);
+    expect(f.regional).not.toHaveBeenCalled();
+    expect(f.count('/v1/briqs/bq_one/exec')).toBe(1);
+  });
+
+  it('fetches once, when the second command is sent, and the third goes regional', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    await briq.exec('bq_one', ['true']);
+    await tick();
+    expect(f.count('/access')).toBe(0);
+    await briq.exec('bq_one', ['true']);
+    expect(f.count('/access')).toBe(1);
+    expect(f.count('/v1/briqs/bq_one/exec')).toBe(2);
+    expect(f.regional).not.toHaveBeenCalled();
+    f.gates[0]!.resolve();
+    await tick();
+    await briq.exec('bq_one', ['true']);
+    expect(f.regional).toHaveBeenCalledTimes(1);
+    expect(f.count('/v1/briqs/bq_one/exec')).toBe(2);
+    expect(f.count('/access')).toBe(1);
+  });
+
+  it('does not repeat the fetch while one is in flight', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    for (let i = 0; i < 4; i++) await briq.exec('bq_one', ['true']);
+    expect(f.count('/access')).toBe(1);
+  });
+
+  it('cancels the fetch of a destroyed briq and discards its late answer', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    await briq.exec('bq_one', ['true']);
+    await briq.exec('bq_one', ['true']);
+    expect(f.count('/access')).toBe(1);
+    await briq.destroy('bq_one');
+    f.gates[0]!.resolve();
+    await tick();
+    await briq.exec('bq_one', ['true']);
+    expect(f.regional).not.toHaveBeenCalled();
+    expect(f.count('/access')).toBe(1);
+  });
+
+  it('counts commands again for a briq destroyed between two commands', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    await briq.exec('bq_one', ['true']);
+    await briq.destroy('bq_one');
+    await briq.exec('bq_one', ['true']);
+    await tick();
+    expect(f.count('/access')).toBe(0);
+  });
+
+  it('starts one fetch when two first commands are sent together, and the third goes regional', async () => {
+    const f = api();
+    const briq = lazyClient(f);
+    await briq.run(input);
+    await Promise.all([briq.exec('bq_one', ['true']), briq.exec('bq_one', ['true'])]);
+    expect(f.count('/v1/briqs/bq_one/exec')).toBe(2);
+    expect(f.count('/access')).toBe(1);
+    expect(f.regional).not.toHaveBeenCalled();
+    f.gates[0]!.resolve();
+    await tick();
+    await briq.exec('bq_one', ['true']);
+    expect(f.regional).toHaveBeenCalledTimes(1);
+    expect(f.count('/access')).toBe(1);
+  });
+
+  it('never sends an expired or spent grant, goes through the API and fetches the next one', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const f = api();
+      const briq = lazyClient(f);
+      await briq.run(input);
+      await briq.exec('bq_one', ['true']);
+      await briq.exec('bq_one', ['true']);
+      f.gates[0]!.resolve();
+      await tick();
+      vi.setSystemTime(Date.now() + 60_000);
+      await briq.exec('bq_one', ['true']);
+      expect(f.regional).not.toHaveBeenCalled();
+      expect(f.count('/v1/briqs/bq_one/exec')).toBe(3);
+      expect(f.count('/access')).toBe(2);
+      f.gates[1]!.resolve();
+      await tick();
+      await briq.exec('bq_one', ['true']);
+      expect(f.regional).toHaveBeenCalledTimes(1);
+      await briq.exec('bq_one', ['true']);
+      expect(f.regional).toHaveBeenCalledTimes(1);
+      expect(f.count('/v1/briqs/bq_one/exec')).toBe(4);
+      expect(f.count('/access')).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does nothing when asked to fetch at create', () => {
+    const discover = vi.fn(async () => grant('bq_one'));
+    new ExecutionRouter({ fetch: vi.fn() }, false).fetchInBackground('bq_one', discover);
+    expect(discover).not.toHaveBeenCalled();
+  });
+
+  it('keeps the tracked briqs bounded', async () => {
+    const router = new ExecutionRouter({ fetch: vi.fn() }, false);
+    const discover = vi.fn(async () => {
+      throw new Error('no');
+    });
+    for (let i = 0; i < 1100; i++) await router.access(`bq_${i}`, discover);
+    expect(discover).not.toHaveBeenCalled();
+    await router.access('bq_1099', discover);
+    expect(discover).toHaveBeenCalledTimes(1);
+  });
+
+  it('native sandbox: create and the first command ask for nothing, the second starts the fetch', async () => {
+    const f = api();
+    const original = f.control.getMockImplementation()!;
+    f.control.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/v1/briqs' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        f.bodies.push(body);
+        return Response.json({
+          briqs: [
+            {
+              ...body.spec,
+              ...body,
+              id: 'bq_one',
+              teamId: 't',
+              state: 'running',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        });
+      }
+      return original(url, init);
+    });
+    const provider = nativeSandbox({
+      apiKey: 'k',
+      baseUrl: 'https://api.test',
+      fetch: f.control,
+      eagerChecks: false,
+      execution: { fetch: f.regional },
+    });
+    const created = await provider.create({ labels: {} });
+    const command = {
+      cmd: ['true'],
+      cwd: '/workspace',
+      env: {},
+      timeoutMs: 2000,
+      live: false,
+      onChunk: () => {},
+    };
+    await provider.run(created.id, command);
+    await tick();
+    expect(f.count('/access')).toBe(0);
+    await provider.run(created.id, command);
+    expect(f.count('/access')).toBe(1);
+    expect(f.regional).not.toHaveBeenCalled();
+    f.gates[0]!.resolve();
+    await tick();
+    await provider.run(created.id, command);
+    expect(f.regional).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -398,7 +603,7 @@ describe('a busy refusal', () => {
 });
 
 describe('native sandbox', () => {
-  function native(execution: object = {}, eagerChecks = false) {
+  function native(execution: object = { access: 'background' }, eagerChecks = false) {
     const f = api();
     const original = f.control.getMockImplementation()!;
     let created: Record<string, unknown> | undefined;
@@ -490,7 +695,7 @@ describe('native sandbox', () => {
   });
 
   it('forgets the grant of a create that failed its readiness check and was cleaned up', async () => {
-    const { f, provider } = native({}, true);
+    const { f, provider } = native({ access: 'background' }, true);
     const base = f.control.getMockImplementation()!;
     f.control.mockImplementation(async (url, init) => {
       const path = new URL(String(url)).pathname;

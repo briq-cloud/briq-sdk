@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+### Changed
+
+- Regional execution access is now fetched lazily. `execution.access` has a new default, `'lazy'`: nothing is fetched when a briq is created or starts running, the first two commands of a briq go through the API, and the fetch starts, in the background, when the second one is sent. A briq that runs one command never calls `/access`, and the third command can go to the regional origin. 0.4.0 and 0.4.1 fetched as soon as the briq ran; in production bursts of 50 one-command briqs that fetch was never used (0 of 200 briqs) and cost 22–32 refused or failed grants per burst. `destroy` still cancels the fetch and forgets the briq's count of commands.
+- The local stdio MCP server (`@briq/mcp`) builds its client on the SDK default, so the first two `briq_exec` calls on a briq now go through the API and regional routing starts at the third. Set `BRIQ_SDK_ACCESS=background` in the server's environment for the 0.4.x timing.
+- `'background'` keeps its 0.4.x behaviour (fetch as soon as the briq runs) and is selected with the option or `BRIQ_SDK_ACCESS=background`. `'inline'` is unchanged. An unknown value of the variable falls back to `'lazy'`.
+
 ## 0.4.1
 
 ### Fixed

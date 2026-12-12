@@ -9,22 +9,23 @@ export interface ExecutionOptions {
    * and team context to remain fixed for this client. */
   maxCommands?: number;
   /**
-   * When a briq's execution access is fetched. `background` (default): a create asks for none, and
-   * the client fetches it in the background once the briq runs. A command sent before it has
-   * arrived goes through the API, never waits for it, and later ones go to the regional origin.
-   * `inline` (deprecated, removed in a later release): the create also answers with the access for
-   * the first command, which adds its time to the create. Default from the `BRIQ_SDK_ACCESS`
-   * environment variable, else `background`.
+   * When a briq's execution access is fetched. `lazy` (default): a create asks for none, and the
+   * fetch starts, in the background, when the briq's second command is sent. The first two commands
+   * go through the API, never wait for it, and later ones go to the regional origin: a briq that
+   * runs one command never asks for access. `background`: the fetch starts as soon as the briq
+   * runs, so a command sent a moment later may already use it. `inline` (deprecated, removed in a
+   * later release): the create also answers with the access for the first command, which adds its
+   * time to the create. Default from the `BRIQ_SDK_ACCESS` environment variable, else `lazy`.
    */
   access?: AccessMode;
 }
 
-export type AccessMode = 'background' | 'inline';
-const ACCESS_MODES: readonly string[] = ['background', 'inline'];
+export type AccessMode = 'lazy' | 'background' | 'inline';
+const ACCESS_MODES: readonly string[] = ['lazy', 'background', 'inline'];
 function modeFromEnv(): AccessMode {
   const value = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
     ?.env?.BRIQ_SDK_ACCESS;
-  return value === 'inline' ? 'inline' : 'background';
+  return value === 'inline' || value === 'background' ? value : 'lazy';
 }
 
 /** Background `/access` calls in flight at once, across every router of the process. */
@@ -127,6 +128,8 @@ export class ExecutionRouter {
   private readonly maxCommands: number;
   private readonly mode: AccessMode;
   private readonly fetching = new Map<string, Fetch>();
+  /** `lazy`: the briqs that already had a command, the next one starts their fetch. */
+  private readonly commanded = new Set<string>();
   private legacyDiscovery = false;
   private createAccessRefused = false;
   private readonly cooldown = new Map<string, number>();
@@ -138,7 +141,7 @@ export class ExecutionRouter {
     this.maxCommands = options?.maxCommands ?? (customControl ? 1 : 4);
     this.mode = options?.access ?? modeFromEnv();
     if (!ACCESS_MODES.includes(this.mode))
-      throw new TypeError('execution access must be background or inline');
+      throw new TypeError('execution access must be lazy, background or inline');
     if (!Number.isSafeInteger(this.maxCommands) || this.maxCommands < 1 || this.maxCommands > 16)
       throw new TypeError('execution maxCommands must be an integer from 1 to 16');
   }
@@ -163,9 +166,10 @@ export class ExecutionRouter {
     const cached = this.take(id);
     if (cached) return cached;
     if ((this.cooldown.get(id) ?? 0) > Date.now()) return null;
-    if (this.mode === 'background') {
+    if (this.mode !== 'inline') {
       // Never wait for access: this command goes through the API, and a later one finds it.
-      this.fetchInBackground(id, discover);
+      // `lazy` asks for nothing until a briq has had one command.
+      if (this.mode === 'background' || this.firstDone(id)) this.startFetch(id, discover);
       return null;
     }
     let pending = this.pending.get(id);
@@ -206,13 +210,27 @@ export class ExecutionRouter {
     };
   }
 
+  /** Whether `id` already had a command; records this one. The set is bounded, oldest out. */
+  private firstDone(id: string): boolean {
+    if (this.commanded.has(id)) return true;
+    if (this.commanded.size >= MAX_TRACKED)
+      this.commanded.delete(this.commanded.keys().next().value!);
+    this.commanded.add(id);
+    return false;
+  }
+
   /**
    * Starts fetching the access of a running briq in the background: at most `MAX_BACKGROUND` calls
    * at a time in the process, the rest queued in order. Never rejects. Does nothing in `inline`
-   * mode, or when the briq is already being fetched.
+   * mode, or when the briq is already being fetched, and nothing in `lazy` mode either: a running
+   * briq waits for its second command.
    */
   fetchInBackground(id: string, discover: DiscoverAccess) {
-    if (!this.transport || this.mode !== 'background' || this.fetching.has(id)) return;
+    if (this.mode !== 'lazy') this.startFetch(id, discover);
+  }
+
+  private startFetch(id: string, discover: DiscoverAccess) {
+    if (!this.transport || this.mode === 'inline' || this.fetching.has(id)) return;
     if (this.fetching.size >= MAX_TRACKED) return;
     const entry: Fetch = { cancelled: false, abort: new AbortController() };
     this.fetching.set(id, entry);
@@ -227,6 +245,7 @@ export class ExecutionRouter {
       entry.abort.abort();
     }
     this.fetching.delete(id);
+    this.commanded.delete(id);
     this.cache.delete(id);
     this.cooldown.delete(id);
   }
