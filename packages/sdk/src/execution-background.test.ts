@@ -95,15 +95,17 @@ const client = (f: ReturnType<typeof api>, execution = {}) =>
     fetch: f.control,
     execution: { fetch: f.regional, access: 'background', ...execution },
   });
-const lazyClient = (f: ReturnType<typeof api>, execution = {}) =>
+const defaultClient = (f: ReturnType<typeof api>, execution = {}) =>
   new Briq('k', { fetch: f.control, execution: { fetch: f.regional, ...execution } });
+const lazyClient = (f: ReturnType<typeof api>, execution = {}) =>
+  defaultClient(f, { access: 'lazy', ...execution });
 
 describe('create without inline access', () => {
   it.each([{}, { access: 'lazy' as const }, { access: 'background' as const }])(
     'sends no access on create by default (%o)',
     async (execution) => {
       const f = api();
-      await lazyClient(f, execution).run(input);
+      await defaultClient(f, execution).run(input);
       expect(f.bodies[0]!.access).toBeUndefined();
     },
   );
@@ -113,7 +115,7 @@ describe('create without inline access', () => {
     await client(f, { access: 'inline' }).run(input);
     expect(f.bodies[0]!.access).toBeDefined();
     vi.stubEnv('BRIQ_SDK_ACCESS', 'inline');
-    await lazyClient(f).run(input);
+    await defaultClient(f).run(input);
     expect(f.bodies[1]!.access).toBeDefined();
     await tick();
     expect(f.count('/access')).toBe(0);
@@ -126,20 +128,21 @@ describe('create without inline access', () => {
     expect(f.bodies[0]!.access).toBeUndefined();
     vi.stubEnv('BRIQ_SDK_ACCESS', 'nonsense');
     const g = api();
-    const unknown = lazyClient(g);
+    const unknown = defaultClient(g);
     await unknown.run(input);
     expect(g.bodies[0]!.access).toBeUndefined();
     await unknown.exec('bq_one', ['true']);
     await tick();
     expect(g.count('/access')).toBe(0);
     await unknown.exec('bq_one', ['true']);
-    expect(g.count('/access')).toBe(1);
+    await tick();
+    expect(g.count('/access')).toBe(0);
   });
 
-  it('reads lazy and background from BRIQ_SDK_ACCESS, lazy by default', async () => {
+  it('reads lazy and background from BRIQ_SDK_ACCESS', async () => {
     const asked = async () => {
       const f = api();
-      await lazyClient(f).run(input);
+      await defaultClient(f).run(input);
       await tick();
       return f.count('/access');
     };
@@ -273,7 +276,100 @@ describe('background access', () => {
   });
 });
 
-describe('lazy access (the default)', () => {
+describe('central access (the default)', () => {
+  it('sends no access on create and makes no /access call over many commands', async () => {
+    const f = api();
+    const briq = defaultClient(f);
+    await briq.run(input);
+    for (let i = 0; i < 6; i++) await briq.exec('bq_one', ['true']);
+    await tick();
+    expect(f.bodies[0]!.access).toBeUndefined();
+    expect(f.count('/access')).toBe(0);
+    expect(f.count('/v1/briqs/bq_one/exec')).toBe(6);
+    expect(f.regional).not.toHaveBeenCalled();
+  });
+
+  it('is what an unset or unknown BRIQ_SDK_ACCESS gives, and what the option and the variable can name', async () => {
+    const asked = async (execution = {}) => {
+      const f = api();
+      const briq = defaultClient(f, execution);
+      await briq.run(input);
+      for (let i = 0; i < 3; i++) await briq.exec('bq_one', ['true']);
+      await tick();
+      return f.count('/access');
+    };
+    expect(await asked()).toBe(0);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'nonsense');
+    expect(await asked()).toBe(0);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'central');
+    expect(await asked()).toBe(0);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'lazy');
+    expect(await asked()).toBe(1);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'background');
+    expect(await asked()).toBe(1);
+    vi.stubEnv('BRIQ_SDK_ACCESS', 'lazy');
+    expect(await asked({ access: 'central' })).toBe(0);
+  });
+
+  it('keeps nothing to forget: destroy leaves later commands on the API', async () => {
+    const f = api();
+    const briq = defaultClient(f);
+    await briq.run(input);
+    await briq.exec('bq_one', ['true']);
+    await briq.destroy('bq_one');
+    await briq.exec('bq_one', ['true']);
+    expect(f.count('/access')).toBe(0);
+    expect(f.regional).not.toHaveBeenCalled();
+  });
+
+  it('native sandbox: a create and its commands never ask for access', async () => {
+    const f = api();
+    const original = f.control.getMockImplementation()!;
+    f.control.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/v1/briqs' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        f.bodies.push(body);
+        return Response.json({
+          briqs: [
+            {
+              ...body.spec,
+              ...body,
+              id: 'bq_one',
+              teamId: 't',
+              state: 'running',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        });
+      }
+      return original(url, init);
+    });
+    const provider = nativeSandbox({
+      apiKey: 'k',
+      baseUrl: 'https://api.test',
+      fetch: f.control,
+      eagerChecks: false,
+      execution: { fetch: f.regional },
+    });
+    const created = await provider.create({ labels: {} });
+    const command = {
+      cmd: ['true'],
+      cwd: '/workspace',
+      env: {},
+      timeoutMs: 2000,
+      live: false,
+      onChunk: () => {},
+    };
+    for (let i = 0; i < 4; i++) await provider.run(created.id, command);
+    await tick();
+    expect(f.bodies[0]!.access).toBeUndefined();
+    expect(f.count('/access')).toBe(0);
+    expect(f.regional).not.toHaveBeenCalled();
+  });
+});
+
+describe('lazy access', () => {
   it('asks for no access for a briq that runs one command', async () => {
     const f = api();
     const briq = lazyClient(f);
@@ -385,12 +481,15 @@ describe('lazy access (the default)', () => {
 
   it('does nothing when asked to fetch at create', () => {
     const discover = vi.fn(async () => grant('bq_one'));
-    new ExecutionRouter({ fetch: vi.fn() }, false).fetchInBackground('bq_one', discover);
+    new ExecutionRouter({ fetch: vi.fn(), access: 'lazy' }, false).fetchInBackground(
+      'bq_one',
+      discover,
+    );
     expect(discover).not.toHaveBeenCalled();
   });
 
   it('keeps the tracked briqs bounded', async () => {
-    const router = new ExecutionRouter({ fetch: vi.fn() }, false);
+    const router = new ExecutionRouter({ fetch: vi.fn(), access: 'lazy' }, false);
     const discover = vi.fn(async () => {
       throw new Error('no');
     });
@@ -428,7 +527,7 @@ describe('lazy access (the default)', () => {
       baseUrl: 'https://api.test',
       fetch: f.control,
       eagerChecks: false,
-      execution: { fetch: f.regional },
+      execution: { fetch: f.regional, access: 'lazy' },
     });
     const created = await provider.create({ labels: {} });
     const command = {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.3
+
+### Changed
+
+- Regional execution access is opt-in. The default `execution.access` is now `'central'`: the client never calls `/access`, and every command goes through the API. Set `execution.access` to `'lazy'` (the 0.4.2 default), `'background'` or `'inline'`, or `BRIQ_SDK_ACCESS` to the same values, to send commands directly to the regional origin. The option wins over the variable. An unknown value of the variable means `'central'`.
+- Measured in production from a US East Coast client, with one briq at a time, regional commands took 112 ms at p50 against 243 ms through the API. With 10 briqs at once, they took 854 ms per command against 247 ms at p50, and 16.5 s for 30 commands against 7.6 s (2.2 times slower). Briqs outside us-east have no regional route.
+- The local stdio MCP server (`@briq/mcp`) builds its client on the SDK default, so every `briq_exec` call goes through the API. Set `BRIQ_SDK_ACCESS=lazy` or `background` in the server's environment to opt in.
+- The CLI keeps its own setting and is unchanged.
+
 ## 0.4.2
 
 ### Changed

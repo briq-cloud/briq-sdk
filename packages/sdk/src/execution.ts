@@ -9,23 +9,25 @@ export interface ExecutionOptions {
    * and team context to remain fixed for this client. */
   maxCommands?: number;
   /**
-   * When a briq's execution access is fetched. `lazy` (default): a create asks for none, and the
-   * fetch starts, in the background, when the briq's second command is sent. The first two commands
-   * go through the API, never wait for it, and later ones go to the regional origin: a briq that
-   * runs one command never asks for access. `background`: the fetch starts as soon as the briq
-   * runs, so a command sent a moment later may already use it. `inline` (deprecated, removed in a
-   * later release): the create also answers with the access for the first command, which adds its
-   * time to the create. Default from the `BRIQ_SDK_ACCESS` environment variable, else `lazy`.
+   * Whether, and when, a briq's regional execution access is fetched. `central` (default): never;
+   * every command goes through the API. The other modes opt in to commands sent directly to the
+   * regional origin. `lazy`: a create asks for none, and the fetch starts, in the background, when
+   * the briq's second command is sent. The first two commands go through the API, never wait for
+   * it, and later ones go to the regional origin. `background`: the fetch starts as soon as the
+   * briq runs, so a command sent a moment later may already use it. `inline` (deprecated, removed
+   * in a later release): the create also answers with the access for the first command, which
+   * adds its time to the create. Default from the `BRIQ_SDK_ACCESS` environment variable, else
+   * `central`.
    */
   access?: AccessMode;
 }
 
-export type AccessMode = 'lazy' | 'background' | 'inline';
-const ACCESS_MODES: readonly string[] = ['lazy', 'background', 'inline'];
+export type AccessMode = 'central' | 'lazy' | 'background' | 'inline';
+const ACCESS_MODES: readonly string[] = ['central', 'lazy', 'background', 'inline'];
 function modeFromEnv(): AccessMode {
   const value = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
     ?.env?.BRIQ_SDK_ACCESS;
-  return value === 'inline' || value === 'background' ? value : 'lazy';
+  return value === 'lazy' || value === 'background' || value === 'inline' ? value : 'central';
 }
 
 /** Background `/access` calls in flight at once, across every router of the process. */
@@ -141,7 +143,7 @@ export class ExecutionRouter {
     this.maxCommands = options?.maxCommands ?? (customControl ? 1 : 4);
     this.mode = options?.access ?? modeFromEnv();
     if (!ACCESS_MODES.includes(this.mode))
-      throw new TypeError('execution access must be lazy, background or inline');
+      throw new TypeError('execution access must be central, lazy, background or inline');
     if (!Number.isSafeInteger(this.maxCommands) || this.maxCommands < 1 || this.maxCommands > 16)
       throw new TypeError('execution maxCommands must be an integer from 1 to 16');
   }
@@ -162,7 +164,7 @@ export class ExecutionRouter {
   }
 
   async access(id: string, discover: DiscoverAccess): Promise<AccessDescriptor | null> {
-    if (!this.transport) return null;
+    if (!this.transport || this.mode === 'central') return null;
     const cached = this.take(id);
     if (cached) return cached;
     if ((this.cooldown.get(id) ?? 0) > Date.now()) return null;
@@ -222,11 +224,11 @@ export class ExecutionRouter {
   /**
    * Starts fetching the access of a running briq in the background: at most `MAX_BACKGROUND` calls
    * at a time in the process, the rest queued in order. Never rejects. Does nothing in `inline`
-   * mode, or when the briq is already being fetched, and nothing in `lazy` mode either: a running
-   * briq waits for its second command.
+   * mode, or when the briq is already being fetched, and nothing in `central` or `lazy` mode
+   * either: a running briq never fetches, or waits for its second command.
    */
   fetchInBackground(id: string, discover: DiscoverAccess) {
-    if (this.mode !== 'lazy') this.startFetch(id, discover);
+    if (this.mode === 'background') this.startFetch(id, discover);
   }
 
   private startFetch(id: string, discover: DiscoverAccess) {

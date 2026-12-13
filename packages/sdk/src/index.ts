@@ -279,8 +279,8 @@ export interface CreateOptions {
   /**
    * `false`: do not ask for the first command's access, even with regional routing on: the create
    * neither carries it nor starts fetching it in the background (with `execution.access:
-   * 'background'`, the first command does; by default, the second one does). For a caller whose
-   * results reach a model, which must never hold it.
+   * 'background'`, the first command does; with `'lazy'`, the second one does; by default
+   * nothing does). For a caller whose results reach a model, which must never hold it.
    */
   access?: false;
   /**

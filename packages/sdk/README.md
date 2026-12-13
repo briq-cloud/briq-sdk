@@ -108,27 +108,34 @@ new Briq(apiKey, {
 
 ### Regional synchronous commands
 
-A finite synchronous `exec` goes to the regional origin whenever the server returns scoped
-access, and to the control API's exec route when the server answers that regional access is
-unsupported (before any command is sent). Async commands, files and terminals use the API
-routes. There is nothing to configure: a client with a custom `fetch` and no `execution.fetch`
-never sends its control credentials to an execution origin, so it stays on the API route.
+Every command goes through the API by default. The client never asks for regional access, so
+there is nothing to fetch and no second route to fall back from. Set `execution.access` to opt in
+to a finite synchronous `exec` sent directly to the regional origin, which the server allows only
+where the briq has a regional route. Async commands, files and terminals always use the API
+routes. A client with a custom `fetch` and no `execution.fetch` never sends its control
+credentials to an execution origin, so it stays on the API route in every mode.
 
 ```ts
 const briq = new Briq(apiKey, {
-  execution: { fetch: executionFetch, maxCommands: 4 }, // both optional
+  execution: { access: 'lazy', fetch: executionFetch, maxCommands: 4 }, // all optional
 });
 ```
 
-`run` asks for no access, and a briq that runs one command never asks for any. The client fetches
-a briq's access in the background when its second command is sent: at most 8 calls at a time in
-the process, the rest queued in order. The first two commands go through the API and never wait for
-the access. The following commands go to the regional origin. A failed fetch leaves the briq on
-the API route (remembered for 5 s), and `destroy` drops a queued or stored access.
+`execution.access` takes one of four modes. The option wins over the `BRIQ_SDK_ACCESS` variable,
+and an unknown value of the variable means `central`.
 
-`execution: { access: 'background' }` (or `BRIQ_SDK_ACCESS=background`) fetches as soon as the briq
-runs instead; pass `{ access: false }` as the second argument of `run` to skip that fetch. The
-default is `'lazy'`.
+| Mode | Access is fetched | Commands |
+| --- | --- | --- |
+| `central` (default) | never | all through the API |
+| `lazy` | in the background, when a briq's second command is sent | the first two through the API, later ones to the regional origin |
+| `background` | in the background, as soon as the briq runs | through the API until the access arrives, then regional |
+| `inline` (deprecated) | with the create | the first command regional |
+
+With `lazy` and `background`, a command never waits for the access. At most 8 fetches run at a
+time in the process, the rest queued in order. A failed fetch leaves the briq on the API route
+(remembered for 5 s), and `destroy` drops a queued or stored access. A briq that runs one command
+under `lazy` never asks for access. Pass `{ access: false }` as the second argument of `run` to
+skip the fetch a `background` create starts.
 
 A short burst of commands may end before the access arrives, and then it goes unused. The same holds
 for a briq that receives one command a minute or less often: access lives at most about a minute, so
@@ -136,14 +143,12 @@ each command goes through the API and each fetch is unused. The first commands o
 through the API, which for a client far from the API's region is slower than the regional origin,
 and a command may wait on the API's side while the access for the same briq is being installed.
 
-A Node process stays alive until the queued fetches have finished, at most 8 at a time. Creating
-briqs starts none by default; a script that sends second commands to many briqs and returns
-lingers for as long as their fetches take.
+A Node process stays alive until the queued fetches have finished, at most 8 at a time. A script
+that sends second commands to many briqs under `lazy`, and returns, lingers for as long as their
+fetches take. `central` starts none.
 
-Set `execution: { access: 'inline' }`, or the environment variable `BRIQ_SDK_ACCESS=inline`, to
-ask for the access in the create request instead. The create then takes longer, and the first
-command goes to the regional origin. The option wins over the variable. Inline access is
-deprecated and will be removed in a later release.
+`inline` asks for the access in the create request. The create then takes longer, and the first
+command goes to the regional origin. It is deprecated and will be removed in a later release.
 
 With the standard transport, the client reserves up to four command admissions and reuses them
 in memory until exhausted or expired. Set `execution.maxCommands` to 1 to disable reuse, or to
@@ -151,7 +156,7 @@ an integer up to 16. Unused reservations expire. Each client keeps at most 1024 
 credentials never go to disk. A custom control transport defaults to one command; reserve more
 only when its credential and team context remain fixed for the lifetime of that client.
 
-Asking for access is safe to repeat, since no command has been sent: after a transport error, a
+The rest of this section applies to the opt-in modes. Asking for access is safe to repeat, since no command has been sent: after a transport error, a
 429, 502, 503 or 504 the client asks again (3 attempts in all, waiting 250 ms then 1 s, or the
 `Retry-After` when it is at most 5 s). A command goes through the API when regional access has
 not arrived or is not available: the briq has no regional route
