@@ -28,10 +28,19 @@ export type {
   BriqSpecInput,
   ForkCopy,
   KeyPolicy,
+  MintedKey,
   RecipeFields,
   SandboxStatus,
   TeamVolume,
   TeamVolumeUpdate,
+};
+/** A key as minted or rotated: `key` is the bearer, shown this once. */
+type MintedKey = {
+  id: string;
+  key: string;
+  prefix: string;
+  policy: KeyPolicy;
+  sandboxId: string | null;
 };
 export { BriqApiError };
 export type { ExecutionOptions };
@@ -942,6 +951,19 @@ export class Briq {
       }>;
     }>('GET', '/v1/keys');
   }
+  /**
+   * Mint a key. A team API key mints only a sandbox credential (`sandboxId` required), within its
+   * own policy: each field no wider than its own, the expiry inherited. A signed-in session mints
+   * any key. The bearer is in the answer once.
+   */
+  mintKey(input: { name: string; sandboxId?: string; policy?: Partial<KeyPolicy> }) {
+    return this.call<MintedKey>('POST', '/v1/keys', input);
+  }
+  /** Replace a key's bearer; its id, scope and policy stay. A team API key rotates only the sandbox credentials of its team that are within its own policy. */
+  rotateKey(id: string) {
+    return this.call<MintedKey>('POST', `/v1/keys/${seg(id)}/rotate`);
+  }
+  /** Revoke a key. A team API key revokes any sandbox credential of its team; a session, any key. */
   revokeKey(id: string) {
     return this.call<{ ok: boolean }>('DELETE', `/v1/keys/${seg(id)}`);
   }

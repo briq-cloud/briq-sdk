@@ -493,3 +493,39 @@ it('destroys without publishing, and manages volumes one path segment each', asy
   ]);
   expect(JSON.parse(String(calls[4]?.init.body))).toEqual({ idleDays: 3 });
 });
+
+it('mints, rotates and revokes keys on the key routes', async () => {
+  const calls: Array<{ method?: string; url: string; body?: string }> = [];
+  const minted = {
+    id: 'key_1',
+    key: 'bq_sbox_x',
+    prefix: 'bq_sbox_x',
+    policy: {},
+    sandboxId: 'bq_a',
+  };
+  const c = new Briq('bq_live_x', {
+    baseUrl: 'http://api.test',
+    fetch: fakeFetch((url, init) => {
+      calls.push({ method: init.method, url, body: init.body as string | undefined });
+      return { status: 200, body: url.endsWith('/v1/keys/key_1') ? { ok: true } : minted };
+    }),
+  });
+  const m = await c.mintKey({
+    name: 'job-42',
+    sandboxId: 'bq_a',
+    policy: { expiresAt: '2027-01-01T00:00:00.000Z' },
+  });
+  expect(m.key).toBe('bq_sbox_x');
+  await c.rotateKey('key/1');
+  await c.revokeKey('key_1');
+  expect(calls.map((x) => `${x.method} ${x.url}`)).toEqual([
+    'POST http://api.test/v1/keys',
+    'POST http://api.test/v1/keys/key%2F1/rotate',
+    'DELETE http://api.test/v1/keys/key_1',
+  ]);
+  expect(JSON.parse(calls[0]!.body!)).toEqual({
+    name: 'job-42',
+    sandboxId: 'bq_a',
+    policy: { expiresAt: '2027-01-01T00:00:00.000Z' },
+  });
+});

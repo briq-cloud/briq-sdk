@@ -113,13 +113,58 @@ export const MAX_ENV_VALUE = 32_768;
 const MAX_ENV_VARS = 100;
 const MAX_ARGS = 64;
 const MAX_ARG = 8_192;
-const Argv = z.array(z.string().max(MAX_ARG)).max(MAX_ARGS);
+
+/**
+ * What a command (`spec.cmd`) may carry, in characters: one argument, and all of them (the most
+ * the 64 arguments of 8,192 characters a stored spec could have, so none is refused again).
+ */
+export const MAX_CMD_ARG = 64 * 1024;
+export const MAX_CMD = 64 * 8_192;
+/** What `execve` takes in one argument, in bytes: a command's characters may need up to 3 each. */
+const MAX_EXEC_ARG_BYTES = 128 * 1024 - 1;
+
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+const grouped = (n: number) => n.toLocaleString('en-US');
+const SCRIPT_HINT = '. For a longer script, put it in a file (files) and run the file with cmd';
+
+/** A string of at most `max` characters; a longer one is refused with its length and the limit. */
+const text = (max: number, hint = '') =>
+  z.string({
+    errorMap: (issue, ctx) =>
+      issue.code === 'too_big' && typeof ctx.data === 'string'
+        ? {
+            message: `too long: ${grouped(ctx.data.length)} characters; the limit is ${grouped(max)}${hint}`,
+          }
+        : { message: ctx.defaultError },
+  });
+
+const Argv = z.array(text(MAX_ARG).max(MAX_ARG)).max(MAX_ARGS);
+const cmdText = (min: number) =>
+  text(MAX_CMD_ARG, SCRIPT_HINT)
+    .min(min)
+    .max(MAX_CMD_ARG)
+    .refine(
+      (a) => utf8Bytes(a) <= MAX_EXEC_ARG_BYTES,
+      (a) => ({
+        message: `too long: ${grouped(utf8Bytes(a))} bytes encoded in UTF-8; the limit is ${grouped(MAX_EXEC_ARG_BYTES)}${SCRIPT_HINT}`,
+      }),
+    )
+    .refine((a) => !a.includes('\0'), 'a command cannot contain NUL');
+const CmdArgv = z
+  .array(cmdText(0))
+  .max(MAX_ARGS)
+  .refine(
+    (argv) => argv.reduce((n, a) => n + a.length, 0) <= MAX_CMD,
+    (argv) => ({
+      message: `too long: ${grouped(argv.reduce((n, a) => n + a.length, 0))} characters in all; the limit is ${grouped(MAX_CMD)}${SCRIPT_HINT}`,
+    }),
+  );
 
 /**
  * A command: a string, run with `sh -c` (`npm start`, `a && b`), or the argv itself. Where a
  * service takes its command from a person or an agent, as a GitHub Actions step takes `run`.
  */
-export const Command = z.union([z.string().min(1).max(MAX_ARG), Argv]);
+export const Command = z.union([cmdText(1), CmdArgv]);
 export type Command = z.infer<typeof Command>;
 
 /** A command as the argv a container runs. */

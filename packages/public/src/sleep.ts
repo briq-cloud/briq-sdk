@@ -92,6 +92,6 @@ export const Sleep = z
       });
   })
   .describe(
-    `When the briq goes to sleep: after this long without use (agent calls, visits to its stack's URLs). A string: ${FORMAT}, never a number. A sleeping briq keeps its disk, costs nothing for compute, and the next use wakes it. "never" keeps it always on (Pro plan and above)`,
+    `When the briq goes to sleep: after this long without use (agent calls, visits to its stack's URLs). A string: ${FORMAT}, never a number. At least "${MIN_SLEEP_MINUTES}m". A sleeping briq keeps its disk, costs nothing for compute, and the next use wakes it. "never" keeps it always on (Pro plan and above)`,
   );
 export type Sleep = z.infer<typeof Sleep>;
