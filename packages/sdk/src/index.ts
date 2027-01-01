@@ -15,6 +15,7 @@ import type {
   TeamVolume,
   TeamVolumeUpdate,
 } from '@briq/public';
+import { costLine } from './cost-line.js';
 import { BriqApiError } from './errors.js';
 import {
   type ExecutionOptions,
@@ -507,10 +508,11 @@ export class Briq {
   }
   /**
    * The team's briqs, newest first. `labels` (all must match), `name` and `state` (any of)
-   * filter. Without `limit` and `cursor` the answer is the whole list; with them it is a page,
-   * and `nextCursor` is set while more remain: pass it back as `cursor`. A briq shown as
-   * `sleeping` is stopped: filter it with `state: 'stopped'`. On a page, `costLine` covers
-   * that page only. A label key that holds `=` cannot be filtered on and is refused.
+   * filter. Without `limit` and `cursor` the answer is the whole list, read 500 briqs at a
+   * time; with either it is one page, and `nextCursor` is set while more remain: pass it back
+   * as `cursor`. A briq shown as `sleeping` is stopped: filter it with `state: 'stopped'`.
+   * On a page, `costLine` covers that page only. A label key that holds `=` cannot be
+   * filtered on and is refused.
    */
   async list(
     opts: {
@@ -528,20 +530,31 @@ export class Briq {
       throw new Error(
         `cannot filter on the label "${bad}": a label key holding "=" is not sent as key=value`,
       );
-    return this.call<{ briqs: BriqRecord[]; costLine: string; nextCursor?: string }>(
-      'GET',
-      '/v1/briqs',
-      undefined,
-      {
-        stack: opts.stack,
-        all: opts.all ? 'true' : undefined,
-        name: opts.name,
-        state: opts.state,
-        label: opts.labels && Object.entries(opts.labels).map(([k, v]) => `${k}=${v}`),
-        limit: opts.limit,
-        cursor: opts.cursor,
-      },
-    );
+    const page = (cursor: string | undefined) =>
+      this.call<{ briqs: BriqRecord[]; costLine: string; nextCursor?: string }>(
+        'GET',
+        '/v1/briqs',
+        undefined,
+        {
+          stack: opts.stack,
+          all: opts.all ? 'true' : undefined,
+          name: opts.name,
+          state: opts.state,
+          label: opts.labels && Object.entries(opts.labels).map(([k, v]) => `${k}=${v}`),
+          limit: opts.limit,
+          cursor,
+        },
+      );
+    const first = await page(opts.cursor);
+    if (opts.limit !== undefined || opts.cursor !== undefined || !first.nextCursor) return first;
+    const briqs = [...first.briqs];
+    for (let cursor: string | undefined = first.nextCursor; cursor; ) {
+      const next = await page(cursor);
+      briqs.push(...next.briqs);
+      cursor = next.nextCursor;
+    }
+    const all: typeof first = { briqs, costLine: costLine(briqs) };
+    return all;
   }
   status(id: string) {
     return this.call<{ briq: BriqRecord; costLine: string }>('GET', `/v1/briqs/${seg(id)}`);

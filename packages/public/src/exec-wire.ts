@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+/** The longest synchronous exec, in milliseconds. A longer command runs with `async`. */
+export const SYNC_EXEC_MAX_MS = 60_000;
+
 /** The synchronous public command shape shared with the regional execution entry. */
 export const SyncExecInput = z
   .object({

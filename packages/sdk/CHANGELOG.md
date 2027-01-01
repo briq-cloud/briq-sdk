@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- The API answers a list of briqs 500 at a time. `list()` without `limit` or `cursor` now follows the cursor and still answers every briq, with a `costLine` that covers all of them. With either one it is one page, as before. 0.5.0 and earlier answer only the newest 500 here, with `nextCursor` set. The CLI 0.3.1 has the same behaviour for `briq list` and for a briq named instead of its id.
+
 ## 0.5.0
 
 ### Added

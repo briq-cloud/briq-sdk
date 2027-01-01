@@ -54,7 +54,8 @@ describe('Briq client', () => {
       baseUrl: 'http://api.test',
       fetch: fakeFetch((url) => {
         urls.push(url);
-        return { status: 200, body: { briqs: [], costLine: 'c', nextCursor: 'n' } };
+        const more = urls.length === 1 ? { nextCursor: 'n' } : {};
+        return { status: 200, body: { briqs: [], costLine: 'c', ...more } };
       }),
     });
     const page = await c.list({
